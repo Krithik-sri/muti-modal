@@ -18,7 +18,7 @@ FUNCS = {"c2", "foot2", "make_zone", "inside_zone", "head_of", "near_px", "_slac
          "win_starts", "tiles_of", "win_moved", "softmax_np", "ppe_state", "tile_state", "soft_symbolic_filter",
          "build_merged_frame", "route", "canvas_zones", "motion_grid", "grid_boxes", "canvas_tiles", "grids", "decode",
          "nms", "detections", "_rb", "_rule"}
-ASSIGNS = {"DEMO_CONFIG", "_W", "_RA", "_DECK", "EXTRA_RULES", "_ids", "MERGED_CFG", "MERGED_RULES", "RELEVANT",
+ASSIGNS = {"DEMO_CONFIG", "_W", "_RA", "_DECK", "EXTRA_RULES", "_ids", "MERGED_CFG", "MERGED_RULES", "RELEVANT", "DECK_ONLY_RULES",
            "IOGP_CFG", "IOGP_RULES"}
 
 def extract():
@@ -27,17 +27,17 @@ def extract():
                        boost_ratio=0.5),
               C=3, P_=0, H_=1, F_=2, NO=0, YES=1, UNK=2, PX_PER_METRE=10.0, NEAR_M=4.0, JITTER_PX=2, CALIB_EPS_M=0.25,
               DETECTOR_OF_CLS={0: "person", 1: "hardhat", 2: "forklift"},
-              DECK_ZONES=[dict(id="Deck-All", zone="exclusion-zone")],
+              DECK_ZONES=[dict(id="Deck-All", zone="exclusion-zone"), dict(id="Deck", zone="walkway")],
               MCFG=dict(ppe_hw=(96, 48), tile_hw=(48, 48), tile_unc_ratio=0.5, orphan_penalty=0.5, route_cap=8,
                         rescued_existence_uncertain=True, tile_motion_thr=0.03,
-                        policy={"HELMET_RA": "hold", "VEST_RA": "hold", "NEAR_FORKLIFT": "raise", "FIRE_DECK": "raise",
-                                "SMOKE_DECK": "raise"}),
+                        policy={"HELMET_RA": "hold", "VEST_RA": "hold", "GOGGLES_RA": "hold", "NEAR_FORKLIFT": "raise",
+                                "FIRE_DECK": "raise", "SMOKE_DECK": "raise", "EDGE": "raise", "LIFT": "raise", "FALL": "raise"}),
               CCFG=dict(motion_tile=32, motion_thr=0.02))
     tree = ast.parse(SRC)
     for node in tree.body:
         keep = (isinstance(node, ast.FunctionDef) and node.name in FUNCS) or \
                (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in ASSIGNS for t in node.targets)) or \
-               (isinstance(node, ast.For) and "EXTRA_RULES.append" in ast.unparse(node))
+               (isinstance(node, (ast.For, ast.Expr)) and "EXTRA_RULES.append" in ast.unparse(node))
         if keep:
             exec(compile(ast.Module([node], []), "notebook", "exec"), ns)
             if isinstance(node, ast.FunctionDef) and node.name == "make_zone":
@@ -117,7 +117,8 @@ def main():
         for i in range(int(rng.integers(0, 2))):
             objs.append((f"f{len(objs)}", 2, rbox(rng, wmin=24, wmax=40, hmin=16, hmax=28)))
         tri = ["no", "yes", "unknown"]
-        ppe = {o[0]: dict(hardhat=tri[int(rng.integers(0, 3))], vest=tri[int(rng.integers(0, 3))]) for o in objs if o[1] == 0}
+        ppe = {o[0]: dict(hardhat=tri[int(rng.integers(0, 3))], vest=tri[int(rng.integers(0, 3))], goggles=tri[int(rng.integers(0, 3))])
+               for o in objs if o[1] == 0}
         tiles = {}
         for r in range(7):
             for c in range(7):

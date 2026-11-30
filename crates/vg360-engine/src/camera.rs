@@ -4,6 +4,7 @@
 //! every look cut into model-size crops at FULL resolution, inferred in one OpenVINO batch, decoded +
 //! NMS-ed here and joined with `regions::join` -> PPE per TRACK (cached, staggered refresh) -> gated
 //! fire/smoke tiles (round-robin) -> fusion -> routing -> iogp-runtime per camera.
+use crate::fall::{Falls, Pose as FallPose};
 use crate::frame::{PpeOut, Shared};
 use crate::guard::{apply, CamGuard, GuardCfg, GuardOut, Mode, I3};
 use crate::ov::{OvModel, Result};
@@ -16,8 +17,8 @@ use vg360_core::adapter::Obj;
 use vg360_core::bundle::Bundle;
 use vg360_core::deck::{mul3, DeckMap, M3};
 use vg360_core::decode::Head;
-use vg360_core::fusion::build_merged_frame;
 use vg360_core::fusion::Ppe;
+use vg360_core::fusion::{build_merged_frame, Extras};
 use vg360_core::geometry::Zone;
 use vg360_core::imageops::{canvas_tiles, luma, Rgb};
 use vg360_core::iogp_runtime::fast::Engine as Runtime;
@@ -140,6 +141,9 @@ pub struct Track {
     /// foot point on the deck, metres (calibrated cameras only)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deck_m: Option<[f64; 2]>,
+    /// head height, tilt, down / fallen (calibrated cameras only)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pose: Option<FallPose>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -196,6 +200,7 @@ pub struct CameraPipeline {
     sites: HashMap<String, CameraSite>,
     guards: HashMap<String, CamGuard>,
     guard_cfg: Option<GuardCfg>,
+    falls: HashMap<String, Falls>,
     config: String,
     /// site signals from the rig control system (e.g. "pipe-handling"), sent to the rules as signal objects
     pub signals: Vec<String>,
@@ -237,6 +242,7 @@ impl CameraPipeline {
             sites: HashMap::new(),
             guards: HashMap::new(),
             guard_cfg: None,
+            falls: HashMap::new(),
             config: b.config_json()?,
             signals: Vec::new(),
         })
@@ -494,9 +500,36 @@ impl CameraPipeline {
                 }
             }
         };
+        geometry.zone_near = sh.merged.zone_near.clone();
+        // person-down: 3-D pose of each person on the deck (calibrated cameras only)
+        let mut poses: HashMap<String, FallPose> = HashMap::new();
+        if let Some((cam, (cw, ch))) = site.and_then(|s| s.camera.as_ref()) {
+            let (sx, sy) = (w as f64 / *cw as f64, h as f64 / *ch as f64);
+            let falls = self.falls.entry(camera.to_string()).or_default();
+            for o in &persons {
+                // the box in the calibration view: through the guard's H^-1, then to calibration pixels
+                let cs = [(o.b[0], o.b[1]), (o.b[2], o.b[1]), (o.b[2], o.b[3]), (o.b[0], o.b[3])]
+                    .map(|(x, y)| apply(&cur_to_ref, x as f64, y as f64));
+                let bx = [
+                    cs.iter().map(|p| p.0).fold(f64::INFINITY, f64::min) / sx,
+                    cs.iter().map(|p| p.1).fold(f64::INFINITY, f64::min) / sy,
+                    cs.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max) / sx,
+                    cs.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max) / sy,
+                ];
+                if let Some((_, head_z, tilt, _)) = vg360_scene::scene::box_geometry(cam, bx) {
+                    poses.insert(o.id.clone(), falls.step(&o.id, t, head_z, tilt));
+                }
+            }
+            let live: HashSet<String> = persons.iter().map(|o| o.id.clone()).collect();
+            falls.retain(&|k| live.contains(k));
+        }
+        let extras = Extras {
+            signals: self.signals.clone(),
+            fallen: poses.iter().filter(|(_, p)| p.fallen).map(|(k, _)| k.clone()).collect(),
+        };
         let ppe: Vec<(String, Ppe)> = persons.iter().map(|o| (o.id.clone(), st.ppe[&o.id].1.clone())).collect();
         let plain: Vec<Obj> = objs.iter().map(|o| o.0.clone()).collect();
-        let fz = build_merged_frame(&plain, &ppe, &tiles, &zones, &geometry, &sh.merged, camera, t, &HashSet::new());
+        let fz = build_merged_frame(&plain, &ppe, &tiles, &zones, &geometry, &sh.merged, camera, t, &HashSet::new(), &extras);
         let decision = route(&fz.frame, &fz.unc, &sh.merged.rules, sh.merged.route_cap);
         let mut rf = decision.runtime_frame.clone();
         rf.t = t;
@@ -524,6 +557,7 @@ impl CameraPipeline {
                         .collect(),
                     p_hardhat: ph.clone(),
                     p_vest: pv.clone(),
+                    goggles: s.goggles,
                 },
             );
         }
@@ -543,6 +577,7 @@ impl CameraPipeline {
                         .as_ref()
                         .and_then(|m| m.foot(&o.b))
                         .map(|(x, y)| [x as f64 / 1000.0, y as f64 / 1000.0]),
+                    pose: poses.get(&o.id).copied(),
                 })
                 .collect(),
             ppe: ppe_out,

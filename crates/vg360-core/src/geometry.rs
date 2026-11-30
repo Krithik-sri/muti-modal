@@ -67,6 +67,39 @@ impl Zone {
     }
 }
 
+/// Smallest g >= 0 with g*g >= n (integer square root, rounded up).
+pub fn isqrt_ceil(n: i128) -> i128 {
+    if n <= 0 {
+        return 0;
+    }
+    let mut g = (n as f64).sqrt() as i128;
+    while g * g < n {
+        g += 1;
+    }
+    while g > 0 && (g - 1) * (g - 1) >= n {
+        g -= 1;
+    }
+    g
+}
+
+impl Zone {
+    /// The zone grown outward by `d2` (in the zone's 2x units) along every edge: each half-plane
+    /// `a*x + b*y <= c` becomes `a*x + b*y <= c + g` with `g = ceil(sqrt(a^2 + b^2) * d2)`. Every point
+    /// within Euclidean distance `d2` of the zone lies inside (`proofs/DeckCerts.lean`, `grown_contains`),
+    /// so "near a zone" is "in the grown zone" and keeps the same exact certificates.
+    pub fn grown(&self, d2: i64) -> Zone {
+        let hps = self
+            .hps
+            .iter()
+            .map(|&(a, b, c)| {
+                let g = isqrt_ceil((a as i128 * a as i128 + b as i128 * b as i128) * (d2 as i128 * d2 as i128));
+                (a, b, c + g as i64)
+            })
+            .collect();
+        Zone { id: self.id.clone(), noun: self.noun.clone(), poly: self.poly.clone(), hps }
+    }
+}
+
 /// Lean `inZone` on the foot point.
 pub fn inside_zone(b: &IBox, z: &Zone) -> bool {
     let (x, y) = foot2(b);
@@ -151,6 +184,25 @@ mod tests {
         }
         assert!(inside_zone(&[20, 20, 30, 50], &z));
         assert!(!inside_zone(&[0, 0, 5, 5], &z));
+    }
+    #[test]
+    fn grown_zone_contains_the_neighbourhood() {
+        let z = Zone::new("Z", "height-zone", &[(10, 10), (60, 15), (55, 70), (12, 60)]).unwrap();
+        let g = z.grown(16); // 16 in 2x units = 8 px
+        for x in -20..90i64 {
+            for y in -20..100i64 {
+                let p = [x, y, x, y];
+                // distance (2x units) from (2x, 2y) to the polygon, sampled on its boundary and inside
+                let near = (0..=200).any(|k| {
+                    let (qx, qy) = (k as i64 % 15 * 4 + 8, k as i64 / 15 * 6 + 8);
+                    inside_zone(&[qx / 2, qy / 2, qx / 2, qy / 2], &z) && (2 * x - qx).pow(2) + (2 * y - qy).pow(2) <= 16 * 16
+                });
+                if near {
+                    assert!(inside_zone(&p, &g), "({x}, {y}) is within 8 px of the zone");
+                }
+            }
+        }
+        assert!(inside_zone(&[5, 30, 5, 30], &g) && !inside_zone(&[5, 30, 5, 30], &z));
     }
     #[test]
     fn certificates_are_consistent_with_predicates() {

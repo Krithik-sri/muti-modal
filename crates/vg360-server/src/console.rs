@@ -5,9 +5,10 @@
 //! |---|---|
 //! | `/` Overview | camera cards (latest frame, guard state, tracks, alerts), guard alarms, alert feed |
 //! | `/live` Live | every camera's latest frame with tracks, zones, PPE, fire/smoke tiles; live alerts; site signals |
-//! | `/rules` Rules & evidence | the IOGP rules and their routing policy, incidents with snapshots and proofs, vesdb |
+//! | `/rules` Rules & evidence | the IOGP rules, their approval + MCC gate (armed / shadow and why), routing policy, incidents with snapshots and proofs, vesdb |
 //! | `/twin` Site twin | Rig Twin editor: cameras and zones on the deck plan, *Apply to site* |
 //! | `/settings` Settings | cameras, grounding (image / deck), guard limits, endpoints |
+use crate::auth::{Identity, Role};
 use crate::App;
 use serde_json::Value;
 use std::fmt::Write;
@@ -24,7 +25,7 @@ fn guard_tone(status: &str) -> &'static str {
     }
 }
 
-fn shell(app: &App, active: &str, body: &str) -> String {
+fn shell(app: &App, who: &Identity, active: &str, body: &str) -> String {
     let live = app.live.is_running();
     let alarms = app
         .live
@@ -47,13 +48,28 @@ fn shell(app: &App, active: &str, body: &str) -> String {
         let _ = write!(n, r#"<a href="{href}" class="nav{on}">{label}</a>"#);
     }
     let site = esc(&app.site.lock().unwrap().name);
+    let roles = who.roles.iter().map(|r| format!("{r:?}").to_lowercase()).collect::<Vec<_>>().join(", ");
+    let user = if app.security.auth.enabled() {
+        format!(
+            r#"<form class="user" method="post" action="/logout"><span>{} <small>{}</small></span><button type="submit">Sign out</button></form>"#,
+            esc(&who.name),
+            esc(&roles)
+        )
+    } else {
+        String::new()
+    };
+    let off = if app.security.auth.enabled() {
+        ""
+    } else {
+        r#"<div class="banner bad">Authentication is off: anyone who can reach this port is an administrator. Lab use only.</div>"#
+    };
     let alarm = if alarms > 0 { format!(r#"<span class="pill bad">{alarms} guard alarm</span>"#) } else { String::new() };
     format!(
         r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>VisionGuard360 · {site}</title><link rel="stylesheet" href="/app.css"></head><body>
 <header class="top"><div class="brand"><span class="mark">VG</span>VisionGuard360<small>neuro-symbolic CPU analytics</small></div>
-<nav>{n}</nav><div class="site"><span class="dot live"></span>{site} {alarm}</div></header>
-<main>{body}</main>
+<nav>{n}</nav><div class="site"><span class="dot live"></span>{site} {alarm}</div>{user}</header>
+{off}<main>{body}</main>
 <footer>Rust · OpenVINO CPU · gray detector + colour PPE / fire-smoke cascade · certified grounding · three-valued routing · iogp-runtime</footer>
 </body></html>"#
     )
@@ -84,7 +100,7 @@ fn alert_li(a: &Value) -> String {
     )
 }
 
-pub fn overview(app: &App) -> String {
+pub fn overview(app: &App, who: &Identity) -> String {
     let snap = app.live.snapshot();
     let cams = snap["cameras"].as_array().cloned().unwrap_or_default();
     let alerts = snap["alerts"].as_array().cloned().unwrap_or_default();
@@ -106,14 +122,16 @@ pub fn overview(app: &App) -> String {
 <div class="kpi"><b>{}</b><span>cameras</span><em>{} with a deck calibration</em></div>
 <div class="kpi{}"><b>{}</b><span>camera-guard alarms</span><em>{} paused</em></div>
 <div class="kpi"><b>{}</b><span>alerts since start</span><em>snapshots + SHA-256</em></div>
-<div class="kpi"><b>{}</b><span>IOGP rules</span><em>evidence: {}</em></div></section>"#,
+<div class="kpi"><b>{}/{}</b><span>IOGP rules armed</span><em>gate: {} · evidence: {}</em></div></section>"#,
         cams.len(),
         app.site.lock().unwrap().cameras.iter().filter(|c| c.calibrated).count(),
         if alarms.is_empty() { "" } else { " bad" },
         alarms.len(),
         paused,
         alerts.len(),
-        app.engine.lock().unwrap().rule_ids().len(),
+        app.gate.rows.iter().filter(|r| r.armed).count(),
+        app.gate.rows.len(),
+        app.gate.mode.label(),
         esc(&ev)
     );
     if let Some(c) = alarms.first() {
@@ -170,10 +188,11 @@ pub fn overview(app: &App) -> String {
         b.push_str(&alert_li(a));
     }
     b.push_str(r#"</ol><a class="more" href="/rules">All evidence →</a></aside></div>"#);
-    shell(app, "/", &b)
+    shell(app, who, "/", &b)
 }
 
-pub fn live(app: &App) -> String {
+pub fn live(app: &App, who: &Identity) -> String {
+    let op = who.can(Role::Operator);
     let snap = app.live.snapshot();
     let sig = app.live.signals.read().unwrap().clone();
     let mut b = String::from(r#"<h1>Live analytics <span class="pill" id="live-state">connecting…</span></h1>"#);
@@ -191,36 +210,91 @@ pub fn live(app: &App) -> String {
 <img class="lv" alt="{id}" src="/api/live/{id}/frame.jpg" style="aspect-ratio: {w} / {h}">
 <svg class="ov" viewBox="0 0 {w} {h}" preserveAspectRatio="none"></svg><span class="pill livebadge">LIVE</span></div>
 <figcaption class="caption"><strong>{id}</strong> {src} · <span class="stat">starting…</span>
-<form method="post" action="/api/cameras/{id}/reference" style="display:inline"><button title="after re-aiming the camera">re-capture guard reference</button></form></figcaption></figure>"#,
+{reref}</figcaption></figure>"#,
             src = esc(c["source"].as_str().unwrap_or("")),
+            reref = if op {
+                format!(
+                    r#"<form method="post" action="/api/cameras/{id}/reference" style="display:inline"><button title="after re-aiming the camera">re-capture guard reference</button></form>"#
+                )
+            } else {
+                String::new()
+            },
         );
     }
     let chk = |b: bool| if b { " checked" } else { "" };
+    let dis = if op { "" } else { " disabled title=\"operators set site signals\"" };
     let _ = write!(
         b,
         r#"</section><aside class="stack"><section class="card"><h3>Site signals <small>from the rig control system — sent to the rules as signal objects</small></h3>
-<form id="signals" class="sig"><label><input type="checkbox" name="suspended_load"{}> suspended load (crane)</label>
-<label><input type="checkbox" name="pipe-handling"{}> pipe handling</label></form></section>
+<form id="signals" class="sig"><label><input type="checkbox" name="suspended_load"{}{dis}> suspended load (crane)</label>
+<label><input type="checkbox" name="pipe-handling"{}{dis}> pipe handling</label></form></section>
 <section class="card feed"><h3>Live alerts <small>raised by iogp-runtime · snapshot SHA-256</small></h3><ol id="live-alerts"></ol></section>
 </aside></div><script src="/live.js"></script>"#,
         chk(sig.suspended_load),
         chk(sig.active.iter().any(|a| a == "pipe-handling"))
     );
-    shell(app, "/live", &b)
+    shell(app, who, "/live", &b)
 }
 
-pub fn rules(app: &App) -> String {
+pub fn rules(app: &App, who: &Identity) -> String {
     let rules = app.engine.lock().unwrap().rules_table();
-    let mut b = String::from(
-        r#"<h1>Rules &amp; evidence</h1><section class="card"><h3>IOGP rules <small>from iogp-editor's config.json · routing policy while a decision is uncertain</small></h3><table><tr><th>rule</th><th>LSR</th><th>alert</th><th>policy</th><th>text</th></tr>"#,
+    let g = &app.gate;
+    let mut b = format!(
+        r#"<h1>Rules &amp; evidence</h1><section class="card"><h3>IOGP rules <small>gate: {mode} · rules from iogp-editor (config SHA-256 <code>{sha}</code>) · MCC {val}</small></h3>
+<p class="note">A rule <b>sounds</b> only when it is <b>armed</b>: approved in iogp-editor by someone other than its author, with the approved text unchanged, and validated with an MCC at or above the floor of its severity (critical P1 0.85, high P2 0.75, otherwise P3 0.60). Other rules run in <b>shadow</b>: evaluated and recorded as evidence, never sounded. The policy says what an uncertain decision does.</p>
+<table><tr><th>rule</th><th>LSR / alert</th><th>severity</th><th>approval</th><th>MCC <small>(floor)</small></th><th>tp fp fn tn</th><th>gate</th><th>policy</th><th>text</th></tr>"#,
+        mode = g.mode.label(),
+        sha = esc(&g.config_sha256.chars().take(12).collect::<String>()),
+        val = esc(g
+            .validated_on
+            .as_deref()
+            .map(|v| format!("validated on {v}"))
+            .as_deref()
+            .unwrap_or("not validated (no validation.json)"))
     );
     for r in rules {
+        let row = g.row(&r.0);
+        let appr = match row {
+            Some(x) if x.approved => format!(
+                "v{} by {}{}<br><small>author {}</small>",
+                x.version.unwrap_or(0),
+                esc(x.approved_by.as_deref().unwrap_or("")),
+                x.approved_at.as_deref().map(|a| format!(" · {}", esc(a))).unwrap_or_default(),
+                esc(x.author.as_deref().unwrap_or("?"))
+            ),
+            Some(x) if x.approved_by.is_some() => {
+                format!("<span class=\"pill warn\">void</span> {}", esc(x.approved_by.as_deref().unwrap_or("")))
+            }
+            _ => "<span class=\"pill warn\">draft</span>".into(),
+        };
+        let (mcc, cm, sev, armed, reason) = match row {
+            Some(x) => (
+                format!(
+                    "{} <small>({} {:.2})</small>",
+                    x.mcc.map(|m| format!("{m:.3}")).unwrap_or_else(|| "—".into()),
+                    x.tier,
+                    x.floor
+                ),
+                x.cm.map(|c| format!("{} {} {} {}", c[0], c[1], c[2], c[3])).unwrap_or_else(|| "—".into()),
+                x.severity.clone().unwrap_or_else(|| "—".into()),
+                x.armed,
+                x.reason.clone(),
+            ),
+            None => ("—".into(), "—".into(), "—".into(), false, "not in the gate".into()),
+        };
         let _ = write!(
             b,
-            "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td><span class=\"pill {}\">{}</span></td><td>{}</td></tr>",
+            "<tr><td><code>{}</code></td><td>{}<br><small>{}</small></td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td><td><span class=\"pill {}\">{}</span><br><small>{}</small></td><td><span class=\"pill {}\">{}</span></td><td>{}</td></tr>",
             esc(&r.0),
             esc(&r.1),
             esc(&r.2),
+            esc(&sev),
+            appr,
+            mcc,
+            cm,
+            if armed { "bad" } else { "warn" },
+            if armed { "armed" } else { "shadow" },
+            if armed { String::new() } else { esc(&reason) },
             if r.3 == "raise" {
                 "bad"
             } else if r.3 == "hold" {
@@ -258,10 +332,10 @@ pub fn rules(app: &App) -> String {
         );
     }
     b.push_str("</table></section>");
-    shell(app, "/rules", &b)
+    shell(app, who, "/rules", &b)
 }
 
-pub fn twin(app: &App) -> String {
+pub fn twin(app: &App, who: &Identity) -> String {
     let s = app.site.lock().unwrap();
     let applied = s.twin_applied_at.clone().unwrap_or_else(|| "no twin applied yet".into());
     let b = format!(
@@ -271,10 +345,10 @@ pub fn twin(app: &App) -> String {
         esc(&s.nouns.iter().map(|(a, b)| format!("{a} → {b}")).collect::<Vec<_>>().join(", "))
     );
     drop(s);
-    shell(app, "/twin", &b)
+    shell(app, who, "/twin", &b)
 }
 
-pub fn settings(app: &App) -> String {
+pub fn settings(app: &App, who: &Identity) -> String {
     let s = app.site.lock().unwrap();
     let mut b = String::from(
         r#"<h1>Settings</h1><section class="card"><h3>Cameras <small>stream addresses without credentials</small></h3><table><tr><th>camera</th><th>source</th><th>grounding</th><th>zones</th><th>guard</th></tr>"#,
@@ -297,6 +371,7 @@ pub fn settings(app: &App) -> String {
     let _ = write!(
         b,
         r#"</table></section><section class="card"><h3>Camera guard</h3><p class="note">{}</p></section>
+<section class="card"><h3>Access</h3><p class="note">{}</p><p class="note">Signed in as <b>{}</b>. Viewers see pages and live video; operators also set site signals and re-capture guard references; engineers also apply a Rig Twin; admins do everything. API keys (<code>Authorization: Bearer …</code>) reach <code>/v1</code>. Every change is audited{}.</p></section>
 <section class="card"><h3>Endpoints</h3><dl>
 <dt><code>POST /v1/chat/completions</code></dt><dd>OpenAI-compatible: a frame as image_url, result as JSON</dd>
 <dt><code>GET /v1/models</code> · <code>GET /v1/cameras</code></dt><dd>model id · cameras with health, alerts, timing</dd>
@@ -304,8 +379,11 @@ pub fn settings(app: &App) -> String {
 <dt><code>GET /api/live/&lt;camera&gt;/frame.jpg</code> · <code>GET /api/evidence/&lt;incident&gt;/snapshot.jpg</code></dt><dd>latest frame · alert snapshot</dd>
 <dt><code>POST /api/signals</code> · <code>POST /api/cameras/&lt;camera&gt;/reference</code></dt><dd>site signals · re-capture the guard reference</dd>
 <dt><code>GET|POST /api/twin</code></dt><dd>the applied Rig Twin</dd></dl></section>"#,
-        esc(&s.guard_text)
+        esc(&s.guard_text),
+        esc(&app.security.describe()),
+        esc(&who.name),
+        if app.evidence.vesdb.is_some() { " in the evidence log (vesdb)" } else { " in the server log" }
     );
     drop(s);
-    shell(app, "/settings", &b)
+    shell(app, who, "/settings", &b)
 }

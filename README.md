@@ -22,20 +22,39 @@ crates/vg360-server   OpenAI-compatible GET /v1/models, POST /v1/chat/completion
 2. **Soft symbolic filter**: thresholds `τ_c` from Mondrian split conformal; a weak person
    (`0.5·τ ≤ s < τ`) is rescued by a hard hat on its head or a vest in its colour crop; orphan hard hats are
    kept at half score.
-3. **Colour classifiers**: PPE crop 3×96×48 → hard hat / vest ∈ {no, yes, unknown}; fire/smoke windows
+3. **Colour classifiers**: PPE crop 3×96×48 → hard hat / vest / goggles ∈ {no, yes, unknown} (goggles are unknown
+   when the head is not visible); fire/smoke windows
    3×48×48 (32-px windows at stride 16 on a 128 frame, a 32-px grid at camera resolution) → {none, fire, smoke}.
    Temperature-scaled, thresholds at the middle of the max-MCC plateau.
 4. **Certified grounding** (integer arithmetic at 2× scale, the Lean definitions): `in` zone (foot point in a
-   convex polygon), `wear` (hard hat over the head band), `near` (≤ 4 m at 10 px/m). Every candidate fact
+   convex polygon), `wear` (hard hat over the head band), `near` (≤ 4 m at 10 px/m; near a zone = inside the zone
+   grown by the rule's distance, `Zone::grown`, proved to contain that neighbourhood in `proofs/DeckCerts.lean`). Every candidate fact
    carries a certificate: the box jitter it survives (and ±0.25 m of calibration error for `near`).
 5. **Three-valued fusion**: helmet = crop ⊕ certified HeadOf (conflict or occlusion → unknown); facts with a
    certificate below 2 px, unknown PPE, uncertain tiles, and the in/near facts of rescued persons are UNCERTAIN.
 6. **Routing** (Kleene): a (rule, subject) decision is CERTAIN when every completion of the ≤ 8 uncertain facts
    gives the same answer, else DEFERRED and resolved by the rule's policy: `hold` (HELMET_RA, VEST_RA: silent
-   until certain) or `raise` (NEAR_FORKLIFT, FIRE_DECK, SMOKE_DECK: fail-safe). `proofs/MergedRouting.lean`
+   until certain: HELMET_RA, VEST_RA, GOGGLES_RA) or `raise` (fail-safe: NEAR_FORKLIFT, FIRE_DECK, SMOKE_DECK,
+   EDGE, LIFT, FALL). `proofs/MergedRouting.lean`
    proves a certain value equals the Boolean outcome under every completion.
 7. **iogp-runtime** ([test1_logpeditor](https://github.com/dhaneshkk/test1_logpeditor)), one engine per camera,
    applies `min_seconds`, grace and cooldown to the policy-resolved frame and returns alerts with proofs.
+
+**Site rules** (in the notebook's `EXTRA_RULES`, so in `config.json`):
+
+| rule | when | severity |
+|---|---|---|
+| `GOGGLES_RA` | in a restricted area without goggles for 3 s | high (hold) |
+| `EDGE` | near (≤ 1 m of) a `height-zone` — the twin's *height* zones | critical |
+| `LIFT` | under a suspended load for 3 s: in a `drop-zone` (the twin's *lift* zones) while the crane signal `suspended_load` is on | critical |
+| `FALL` | a fallen person in a walkway for 2 s | high |
+
+**Fall model** (test_clifford's `vg360-scene`): on deck-calibrated cameras each person's box goes through
+`box_geometry` with the camera model → head height and body tilt. *Down* is head < 0.8 m and tilt > 60°; a
+fall is confirmed after 1 s down when the same track stood (head > 1.2 m) within the last 4 s (lying down from
+a crouch is not a fall), and released after 3 standing measurements. A confirmed fall adds a `fall_pose` object
+in the walkway zones it lies in. EDGE, LIFT and FALL need a deck and site signals, which the synthetic notebook
+data cannot score, so they have no MCC and run in shadow until a site validates them (see *Rule gate*).
 
 At camera resolution (e.g. 768×448) the detector runs only on 128-px crops at native resolution inside
 squares around what moved (32-px tile delta) and what is tracked, with a whole-frame pass every 10 frames
@@ -66,12 +85,15 @@ Requires Rust ≥ 1.98 (tamserve-boxes pins iogp-runtime `eaf4b262`, which decla
 pip install openvino                      # or an OpenVINO archive
 export LD_LIBRARY_PATH=$(python -c "import openvino, os; print(os.path.join(os.path.dirname(openvino.__file__), 'libs'))")
 cargo build --release
-./target/release/vg360-server serve --bundle bundle/ --addr 0.0.0.0:8000 --threads 4
+./target/release/vg360-server user add --users users.json --name ana --role admin      # asks for a password
+./target/release/vg360-server user key --users users.json --name ingest                 # prints an API key once
+./target/release/vg360-server serve --bundle bundle/ --users users.json --tls-self-signed --addr 0.0.0.0:8443 --threads 4
 ./target/release/vg360-server frame --bundle bundle/ picture.png --camera RIG7-CAM03
 ```
 
 ```bash
-curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -d @- <<EOF
+curl -s --cacert state/tls/cert.pem https://localhost:8443/v1/chat/completions \
+  -H "Authorization: Bearer $VG360_KEY" -H 'Content-Type: application/json' -d @- <<EOF
 {"model": "vg360", "camera": "RIG7-CAM03", "t": 12.4,
  "messages": [{"role": "user", "content": [
    {"type": "text", "text": "Check IOGP rules"},
@@ -99,7 +121,9 @@ bundle = "bundle"
 threads = 4
 fps = 5.0
 [http]
-addr = "0.0.0.0:8000"
+addr = "0.0.0.0:8443"
+users = "users.json"          # see Access
+tls_self_signed = true
 [decode]                      # tamserve-boxes' [decode]
 width = 768                   # sides must be multiples of 32
 height = 448
@@ -133,7 +157,7 @@ live script, `static/live.js`, extended for fire/smoke tiles, forklifts and fuse
 |---|---|
 | `/` Overview | camera cards (latest frame, guard state, tracks, alerts per rule), guard alarm banner with re-aim guidance, alert feed |
 | `/live` Live | every camera's latest frame with tracks, zones, PPE, fire/smoke tiles and deck positions; live alerts with snapshots; site signals |
-| `/rules` Rules & evidence | the IOGP rules and their routing policy; incidents with proof lines and snapshot SHA-256; vesdb status |
+| `/rules` Rules & evidence | the IOGP rules, their gate (approval, MCC vs floor, armed / shadow and why) and routing policy; incidents with proof lines and snapshot SHA-256; vesdb status |
 | `/twin` Site twin | the Rig Twin editor (cameras and zones on the deck plan), *Apply to site* |
 | `/settings` Settings | cameras and their grounding (image or deck), guard limits, endpoints |
 
@@ -141,6 +165,58 @@ Live updates are server-sent events on `/api/live/events` (`hello`, `frame` ≤ 
 `signals`); `/api/live/<camera>/frame.jpg` is the latest frame. `POST /api/signals
 {"suspended_load": true, "active": ["pipe-handling"]}` sends site signals from the rig control system to the
 rules as signal objects.
+
+## Access: logins, roles, TLS
+
+The console and the API need a login unless authentication is explicitly turned off (`--no-auth` /
+`[http] auth = "off"`, lab use only; the console then shows a red banner).
+
+* **Users** — `vg360-server user add|key|list|remove --users users.json`. The file (mode 600, refused
+  otherwise) holds argon2id password hashes (passwords ≥ 12 characters) and SHA-256 hashes of API keys; no
+  secret is stored in clear. `VG360_PASSWORD` gives the password without a prompt.
+* **Roles** — `viewer` (pages, live video, snapshots) < `operator` (+ site signals, re-capture guard
+  references) < `engineer` (+ apply a Rig Twin) < `admin`. `api` keys reach `/v1` with
+  `Authorization: Bearer <key>`; signed-in operators may also push frames to `/v1/chat/completions`.
+* **Sessions** — a random 256-bit token in an `HttpOnly; SameSite=Strict` cookie (`Secure` over TLS), 12 h;
+  *Sign out* ends it. A cookie-made change must come with this server's `Origin` (or `Referer`), so other sites
+  cannot drive the console. A failed login waits 1 s; 5 in a row lock that user for a minute.
+* **Audit** — logins, failed logins and every state change (signals, references, twin) are written with the
+  user's name to the server log and, with vesdb, the evidence log (`console-action`).
+* **TLS** — `tls_cert` + `tls_key` (PEM), or `tls_self_signed = true`, which makes a certificate once in
+  `<state>/tls` (`tls_names` adds DNS names / IPs). rustls with the *ring* provider; HSTS is sent over TLS.
+  Responses carry `nosniff`, `SAMEORIGIN` framing and a `frame-ancestors 'self'` policy.
+
+```toml
+[http]
+addr = "0.0.0.0:8443"
+users = "users.json"
+tls_self_signed = true
+tls_names = ["rig7-vg360.local", "10.0.0.5"]
+```
+
+## Rule gate: approval + MCC
+
+Ported from test_clifford's rule pipeline: a rule **sounds** only when it is **armed**; every other rule runs
+in **shadow** (evaluated, timed by iogp-runtime, recorded as evidence with `armed: false`, never sounded).
+`/rules` shows each rule's approval, MCC against its floor, confusion matrix and the reason it is in shadow;
+the overview shows armed / total; the gate is written to the evidence log at start (`rule-gate`).
+
+* **Approved** in iogp-editor: the export's `version` has `approved_by` ≠ `author` (four eyes) and its
+  `text_sha256` is the SHA-256 of the rule's text now — an edit after approval voids it.
+* **Validated**: an MCC at or above the floor of its severity — critical **P1 0.85**, high **P2 0.75**,
+  otherwise **P3 0.60** — from `validation.json`. The notebook writes one into the bundle (per rule MCC and
+  `[tp, fp, fn, tn]` of the merged system on its held-out test); a site can replace it with scores from its
+  own labelled footage.
+
+```toml
+[rules]
+gate = "approval+mcc"            # or "mcc" (no sign-off yet), "off" (lab: every rule armed)
+config = "rules/config.json"     # iogp-editor export with approvals (default: the bundle's config.json)
+validation = "site_validation.json"   # default: <bundle>/validation.json
+```
+
+`serve` takes the same as `--gate`, `--rules-config` and `--validation`. `[alerts] shadow = [...]` still
+forces rules into shadow whatever the gate says.
 
 ## Camera guard
 
@@ -179,7 +255,7 @@ spool = "state/vesdb.spool"
 # tokens: VG360_VESDB_WRITE_TOKEN, VG360_VESDB_AUDIT_TOKEN (environment, never this file)
 
 [alerts]
-shadow = ["SMOKE_DECK"]   # recorded but not sounded (armed = false)
+shadow = ["SMOKE_DECK"]   # forced to shadow: recorded but not sounded (armed = false), whatever the rule gate says
 ```
 
 Without `[evidence]` the server still reads `VG360_VESDB_URL` / `VG360_VESDB_WRITE_TOKEN` / `VG360_RIG` /

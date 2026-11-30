@@ -10,7 +10,14 @@
 //! fps = 5.0                    # frames per camera per second through the pipeline
 //!
 //! [http]
-//! addr = "0.0.0.0:8000"
+//! addr = "0.0.0.0:8443"
+//! users = "users.json"         # console logins and API keys (vg360-server user ...); required unless auth = "off"
+//! tls_self_signed = true       # or tls_cert = "cert.pem" + tls_key = "key.pem"
+//!
+//! [rules]
+//! gate = "approval+mcc"        # a rule sounds only if approved (four-eyes) and MCC >= its severity floor
+//! config = "rules/config.json" # iogp-editor export with approvals (default: the bundle's)
+//! validation = "validation.json"  # per-rule MCC (default: the bundle's validation.json)
 //!
 //! [decode]                     # tamserve-boxes' [decode]: decoder, width/height, tcp, stall_seconds, backoff_*
 //! width = 768                  # the camera pipeline wants sides that are multiples of 32
@@ -61,10 +68,46 @@ fn addr() -> String {
 pub struct Http {
     #[serde(default = "addr")]
     pub addr: String,
+    /// users file (argon2id hashes, roles, API key hashes); relative to site.toml
+    pub users: Option<PathBuf>,
+    /// "on" (default) or "off" (lab only: everyone is admin)
+    #[serde(default = "on")]
+    pub auth: String,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    /// generate (once) a self-signed certificate in <state_dir>/tls
+    #[serde(default)]
+    pub tls_self_signed: bool,
+    /// extra DNS names / IPs for the self-signed certificate
+    #[serde(default)]
+    pub tls_names: Vec<String>,
+}
+fn on() -> String {
+    "on".into()
 }
 impl Default for Http {
     fn default() -> Self {
-        Http { addr: addr() }
+        Http { addr: addr(), users: None, auth: on(), tls_cert: None, tls_key: None, tls_self_signed: false, tls_names: vec![] }
+    }
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct RulesSection {
+    /// "approval+mcc" (default), "mcc" or "off"
+    #[serde(default = "approval_mcc")]
+    pub gate: String,
+    /// iogp-editor export replacing the bundle's config.json
+    pub config: Option<PathBuf>,
+    /// per-rule MCC (default: <bundle>/validation.json)
+    pub validation: Option<PathBuf>,
+}
+fn approval_mcc() -> String {
+    "approval+mcc".into()
+}
+impl Default for RulesSection {
+    fn default() -> Self {
+        RulesSection { gate: approval_mcc(), config: None, validation: None }
     }
 }
 
@@ -168,6 +211,8 @@ pub struct SiteCfg {
     pub onvif: OnvifSection,
     #[serde(default)]
     pub alerts: Alerts,
+    #[serde(default)]
+    pub rules: RulesSection,
     #[serde(default, rename = "camera")]
     pub cameras: Vec<CameraCfg>,
 }
@@ -194,6 +239,11 @@ pub fn load(path: &Path) -> Result<(SiteCfg, Vec<Camera>, Vec<(String, CameraSit
     cfg.alerts.jsonl = cfg.alerts.jsonl.as_ref().map(|p| rel(p));
     cfg.state_dir = Some(rel(cfg.state_dir.as_deref().unwrap_or(Path::new("state"))));
     cfg.twin = cfg.twin.as_ref().map(|p| rel(p));
+    for p in
+        [&mut cfg.http.users, &mut cfg.http.tls_cert, &mut cfg.http.tls_key, &mut cfg.rules.config, &mut cfg.rules.validation]
+    {
+        *p = p.as_ref().map(|x| rel(x));
+    }
     if let Some(e) = &mut cfg.evidence {
         e.spool = e.spool.as_ref().map(|p| rel(p));
     }

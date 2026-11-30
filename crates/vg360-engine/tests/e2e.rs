@@ -37,7 +37,7 @@ fn golden_frames_match_the_notebook() {
             diffs.push(format!("objects {:?} vs {:?}", objs(&got["objects"]), objs(&f["objects"])));
         }
         for (id, p) in f["ppe"].as_object().unwrap() {
-            for key in ["hardhat", "vest", "helmet_fused"] {
+            for key in ["hardhat", "vest", "goggles", "helmet_fused"] {
                 if got["ppe"][id][key] != p[key] {
                     diffs.push(format!("ppe {id}.{key}: {} vs {}", got["ppe"][id][key], p[key]));
                 }

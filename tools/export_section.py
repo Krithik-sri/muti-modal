@@ -27,7 +27,7 @@ BUNDLE_JSON = dict(
     det=dict(model=f"detector_gray_{PREC['det']}.xml", img=CFG["img"], strides=CFG["strides"], T=float(BEST_T),
              tau=[float(BEST_TAU[c]) for c in range(C)], min_score=0.05, nms_iou=0.5, boost_ratio=CFG["boost_ratio"],
              precision=PREC["det"]),
-    ppe=dict(model=f"ppe_{PREC['ppe']}.xml", hw=list(MCFG["ppe_hw"]), cal=CAL_PPE),
+    ppe=dict(model=f"ppe_{PREC['ppe']}.xml", hw=list(MCFG["ppe_hw"]), cal=CAL_PPE, heads=list(PPE_HEADS)),
     fire=dict(model=f"fire_{PREC['fire']}.xml", hw=list(MCFG["tile_hw"]), cal=CAL_FIRE["scene"],
               tile=CFG["tile"], tile_stride=CFG["tile_stride"]),
     geometry=dict(px_per_metre=PX_PER_METRE, near_m=NEAR_M, jitter_px=JITTER_PX, calib_eps_m=CALIB_EPS_M),
@@ -44,6 +44,18 @@ BUNDLE_JSON = dict(
     metrics=dict(precision=PREC, bench=BENCH, ppe_crop_mcc_test=MREP.get("ppe_crop_mcc_test"),
                  rules=MREP.get("rules"), lean=dict(ns=LEAN_REPORT.get("status"), routing=MREP["routing_lean"]["status"])))
 json.dump(sanitize(BUNDLE_JSON), open(os.path.join(BUNDLE_DIR, "bundle.json"), "w"), indent=1)
+# ---- validation.json: per-rule MCC on the held-out test (12g), for the Rust approval + MCC gate. A rule
+# raises alarms only when approved in iogp-editor (four-eyes) AND its MCC clears the floor of its severity
+# (critical 0.85 / high 0.75 / else 0.60). Deck-only rules (EDGE, LIFT, FALL) are not scored here.
+def _tier(sev): return {"critical": ("P1", 0.85), "high": ("P2", 0.75)}.get(sev, ("P3", 0.60))
+_val = {}
+for _k in M_ALERTS:
+    _y = np.array(EV[_k]["y"], bool); _m = np.array(EV[_k]["merged"], bool)
+    _sev = next(r["alert"]["severity"] for r in MERGED_RULES if r["id"] == _k); _tr, _fl = _tier(_sev)
+    _val[_k] = dict(id=_k, severity=_sev, tier=_tr, floor=_fl, mcc=MREP["rules"][_k]["mcc_merged"],
+                    cm=[int((_y & _m).sum()), int((~_y & _m).sum()), int((_y & ~_m).sum()), int((~_y & ~_m).sum())])
+json.dump(sanitize(dict(config="config.json", rules=_val, validated_on=f"notebook held-out synthetic test, {len(EV[M_ALERTS[0]]['y'])} frames (QUICK={QUICK}); per-frame alert MCC of the merged system vs rules on true attributes")),
+          open(os.path.join(BUNDLE_DIR, "validation.json"), "w"), indent=1)
 
 # ---- golden: the deployed pipeline (OpenVINO IR, the chosen precision) on test scenes, gate off ----
 def _png(path, u8):
@@ -63,7 +75,7 @@ for _k, (_img, _) in enumerate(test_set[: (12 if QUICK else 60)]):
         png=f"frame_{_k:03d}.png",
         objects=[dict(id=i, cls=v["cls"], box=v["box"], score=v["score"], boosted=v.get("boosted"), orphan=bool(v.get("orphan")))
                  for i, v in _o["objects"].items()],
-        ppe={i: dict(hardhat=v["hardhat"], vest=v["vest"], helmet_fused=v.get("helmet_fused")) for i, v in _o["ppe"].items()},
+        ppe={i: dict(hardhat=v["hardhat"], vest=v["vest"], goggles=v.get("goggles"), helmet_fused=v.get("helmet_fused")) for i, v in _o["ppe"].items()},
         tiles={k: dict(cls=v["cls"], state=v["state"]) for k, v in _o["tiles"].items()},
         uncertain=[dict(fact=u["fact"], kind=u["kind"], point=u["point"], policy=u["policy"]) for u in _o["uncertain_facts"]],
         rescued=_o["rescued"],

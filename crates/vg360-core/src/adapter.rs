@@ -16,9 +16,18 @@ pub struct Geometry {
     /// integer ground map (see [`crate::deck`]). None: image zones and `px_per_metre`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deck: Option<DeckMap>,
+    /// zone noun -> metres for rules that test `near` a zone (e.g. a height-zone within 1 m): a person is
+    /// near the zone when the foot is inside the zone grown by that distance ([`Zone::grown`]).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub zone_near: std::collections::BTreeMap<String, f64>,
 }
 
 impl Geometry {
+    /// The zone grown by `metres` in the zone's own units (2x deck mm, or 2x pixels at `px_per_metre`).
+    pub fn grow(&self, z: &Zone, metres: f64) -> Zone {
+        let unit = if self.deck.is_some() { 1000.0 } else { self.px_per_metre };
+        z.grown((2.0 * metres * unit).ceil() as i64)
+    }
     fn inside(&self, b: &IBox, z: &Zone) -> bool {
         match &self.deck {
             Some(m) => m.foot(b).is_some_and(|p| inside_deck(p, z)),
@@ -85,6 +94,11 @@ pub fn iogp_frame(objs: &[Obj], zones: &[Zone], g: &Geometry, t: f64, camera: &s
             if g.inside(&a.b, z) {
                 facts.push(fact("in", &a.id, &z.id));
             }
+            if let (PERSON, Some(&m)) = (a.cls, g.zone_near.get(&z.noun)) {
+                if g.inside(&a.b, &g.grow(z, m)) {
+                    facts.push(fact("near", &a.id, &z.id));
+                }
+            }
         }
         for b in objs {
             if a.id == b.id {
@@ -108,6 +122,10 @@ pub fn frame_certificates(objs: &[Obj], zones: &[Zone], g: &Geometry) -> Vec<Cer
         for z in zones {
             let (h, delta) = g.cert_in(&a.b, z);
             out.push(Cert { rel: "in", s: a.id.clone(), o: z.id.clone(), holds: h, delta });
+            if let (PERSON, Some(&m)) = (a.cls, g.zone_near.get(&z.noun)) {
+                let (h, delta) = g.cert_in(&a.b, &g.grow(z, m));
+                out.push(Cert { rel: "near", s: a.id.clone(), o: z.id.clone(), holds: h, delta });
+            }
         }
         for b in objs {
             if a.id == b.id {

@@ -13,7 +13,10 @@ Mathlib), that this is sound:
 * `lin_pos_between`: a linear denominator positive at the ends is positive in between;
 * `corners_bound`: over a box, `X` lies between its smallest and largest corner value;
 * `hp_box_in`, `hp_box_out`: a half-plane holds (fails) on an axis box iff it holds (fails) at all corners;
-* `wide`, `narrow`, `near_sound`, `far_sound`: the distance bounds used for `near`.
+* `wide`, `narrow`, `near_sound`, `far_sound`: the distance bounds used for `near`;
+* `cauchy_schwarz2`, `grown_contains`: a zone grown by `g = ceil(sqrt(a^2+b^2) * D)` on each edge
+  (`Zone::grown`) contains every point within distance `D` of the zone, so "near a zone" is "in the grown
+  zone" and keeps the exact certificates above.
 -/
 
 namespace DeckCerts
@@ -152,6 +155,40 @@ theorem far_sound (dx dy kx ky D : Int) (hkx : 0 ≤ kx) (hky : 0 ≤ ky)
     (hx : kx ≤ dx ∨ kx ≤ -dx) (hy : ky ≤ dy ∨ ky ≤ -dy) (h : D*D < kx*kx + ky*ky) : D*D < dx*dx + dy*dy := by
   have := sq_le_of_le_abs kx dx hkx hx
   have := sq_le_of_le_abs ky dy hky hy
+  omega
+
+theorem sq_nonneg' (x : Int) : 0 ≤ x*x := by
+  rcases Int.le_total 0 x with h | h
+  · exact Int.mul_nonneg h h
+  · have : 0 ≤ (-x)*(-x) := Int.mul_nonneg (by omega) (by omega)
+    grind
+
+/-- Cauchy–Schwarz in the plane, as an integer identity. -/
+theorem cauchy_schwarz2 (a b x y : Int) : (a*x + b*y)*(a*x + b*y) ≤ (a*a + b*b)*(x*x + y*y) := by
+  have h : (a*a + b*b)*(x*x + y*y) - (a*x + b*y)*(a*x + b*y) = (a*y - b*x)*(a*y - b*x) := by grind
+  have : 0 ≤ (a*y - b*x)*(a*y - b*x) := sq_nonneg' _
+  omega
+
+/-- A point `p` within distance `D` of a point `q` that satisfies the half-plane `a*x + b*y ≤ c`
+satisfies the grown half-plane `a*x + b*y ≤ c + g`, when `g ≥ 0` and `g*g ≥ (a^2 + b^2) * D^2`. -/
+theorem grown_contains (a b c g D px py qx qy : Int) (hq : a*qx + b*qy ≤ c) (hg : 0 ≤ g)
+    (hgD : (a*a + b*b)*(D*D) ≤ g*g) (hd : (px-qx)*(px-qx) + (py-qy)*(py-qy) ≤ D*D) :
+    a*px + b*py ≤ c + g := by
+  have cs := cauchy_schwarz2 a b (px-qx) (py-qy)
+  have hab : 0 ≤ a*a + b*b := by have := sq_nonneg' a; have := sq_nonneg' b; omega
+  have m : (a*a + b*b)*((px-qx)*(px-qx) + (py-qy)*(py-qy)) ≤ (a*a + b*b)*(D*D) := Int.mul_le_mul_of_nonneg_left hd hab
+  -- s := a*(px-qx) + b*(py-qy) has s*s ≤ g*g, so s ≤ g
+  have hs : (a*(px-qx) + b*(py-qy))*(a*(px-qx) + b*(py-qy)) ≤ g*g := by omega
+  have hle : a*(px-qx) + b*(py-qy) ≤ g := by
+    by_cases h : a*(px-qx) + b*(py-qy) ≤ g
+    · exact h
+    · exfalso
+      have hlt : g < a*(px-qx) + b*(py-qy) := by omega
+      have h1 : g*g ≤ g*(a*(px-qx) + b*(py-qy)) := Int.mul_le_mul_of_nonneg_left (by omega) hg
+      have h2 : g*(a*(px-qx) + b*(py-qy)) < (a*(px-qx) + b*(py-qy))*(a*(px-qx) + b*(py-qy)) :=
+        Int.mul_lt_mul_of_pos_right hlt (by omega)
+      omega
+  have e : a*px + b*py = (a*qx + b*qy) + (a*(px-qx) + b*(py-qy)) := by grind
   omega
 
 end DeckCerts

@@ -31,7 +31,7 @@ fn tri(s: &str) -> Tri {
     }
 }
 fn geometry() -> Geometry {
-    Geometry { px_per_metre: 10.0, near_m: 4.0, jitter_px: 2, calib_eps_m: 0.25, deck: None }
+    Geometry { px_per_metre: 10.0, near_m: 4.0, jitter_px: 2, calib_eps_m: 0.25, deck: None, zone_near: Default::default() }
 }
 fn merged() -> Merged {
     let cfg =
@@ -39,6 +39,10 @@ fn merged() -> Merged {
     let policy: BTreeMap<String, Policy> = [
         ("HELMET_RA", Policy::Hold),
         ("VEST_RA", Policy::Hold),
+        ("GOGGLES_RA", Policy::Hold),
+        ("EDGE", Policy::Raise),
+        ("LIFT", Policy::Raise),
+        ("FALL", Policy::Raise),
         ("NEAR_FORKLIFT", Policy::Raise),
         ("FIRE_DECK", Policy::Raise),
         ("SMOKE_DECK", Policy::Raise),
@@ -46,7 +50,17 @@ fn merged() -> Merged {
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
     .collect();
-    Merged::new(&cfg, policy, vec![DeckZone { id: "Deck-All".into(), zone: "exclusion-zone".into() }], true, 8).unwrap()
+    Merged::new(
+        &cfg,
+        policy,
+        vec![
+            DeckZone { id: "Deck-All".into(), zone: "exclusion-zone".into() },
+            DeckZone { id: "Deck".into(), zone: "walkway".into() },
+        ],
+        true,
+        8,
+    )
+    .unwrap()
 }
 
 #[test]
@@ -172,7 +186,14 @@ fn fusion_and_three_valued_routing() {
             .filter(|o| o.cls == 0)
             .map(|o| {
                 let p = &c["ppe"][&o.id];
-                (o.id.clone(), Ppe { hardhat: tri(p["hardhat"].as_str().unwrap()), vest: tri(p["vest"].as_str().unwrap()) })
+                (
+                    o.id.clone(),
+                    Ppe {
+                        hardhat: tri(p["hardhat"].as_str().unwrap()),
+                        vest: tri(p["vest"].as_str().unwrap()),
+                        goggles: p["goggles"].as_str().map(tri),
+                    },
+                )
             })
             .collect();
         let tiles: Vec<((usize, usize), Tile)> = c["tiles"]
@@ -188,7 +209,7 @@ fn fusion_and_three_valued_routing() {
             })
             .collect();
         let rescued: HashSet<String> = c["rescued"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
-        let fz = build_merged_frame(&objs, &ppe, &tiles, &zones, &g, &m, "CAM-G", 0.0, &rescued);
+        let fz = build_merged_frame(&objs, &ppe, &tiles, &zones, &g, &m, "CAM-G", 0.0, &rescued, &Default::default());
         let facts: Vec<Vec<String>> = fz.frame.facts.iter().map(|f| vec![f.0.clone(), f.1.clone(), f.2.clone()]).collect();
         let want_facts: Vec<Vec<String>> = set_of(&c["facts"]).into_iter().collect();
         let mut fs = facts.clone();

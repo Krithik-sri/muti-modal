@@ -23,6 +23,7 @@ openvino = { version = "0.11.1", features = ["runtime-linking"] }
 vg360-geom = { git = "https://github.com/dhaneshkk/test_clifford", rev = "c86b860b5cb0cb98634c4af59559517bfe4fcda8" }
 vg360-guard = { git = "https://github.com/dhaneshkk/test_clifford", rev = "c86b860b5cb0cb98634c4af59559517bfe4fcda8" }
 vg360-vision = { git = "https://github.com/dhaneshkk/test_clifford", rev = "c86b860b5cb0cb98634c4af59559517bfe4fcda8" }
+vg360-scene = { git = "https://github.com/dhaneshkk/test_clifford", rev = "c86b860b5cb0cb98634c4af59559517bfe4fcda8" }
 vg360-evidence = { git = "https://github.com/dhaneshkk/test_clifford", rev = "c86b860b5cb0cb98634c4af59559517bfe4fcda8" }
 
 [profile.release]
