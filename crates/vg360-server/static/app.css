@@ -170,3 +170,14 @@ svg.ov rect.tile.uncertain { stroke-dasharray: 6 4; }
 svg.ov rect.pb.fork { stroke: #38bdf8; }
 td code, li code { font-size: 12px; }
 .proof { font-size: 12px; opacity: .85; margin: 2px 0 0 0; }
+
+/* sign-in and the signed-in user */
+header.top form.user{display:flex;align-items:center;gap:.5rem;margin-left:1rem;font-size:.85rem}
+header.top form.user small{opacity:.7}
+header.top form.user button{font:inherit;padding:.2rem .6rem;border-radius:6px;border:1px solid currentColor;background:transparent;color:inherit;cursor:pointer}
+body.login main{display:grid;place-items:center;min-height:100vh;padding:1rem}
+form.login{display:flex;flex-direction:column;gap:.8rem;width:min(22rem,100%)}
+form.login label{display:flex;flex-direction:column;gap:.25rem;font-size:.9rem}
+form.login input{font:inherit;padding:.5rem;border-radius:6px;border:1px solid #8886;background:transparent;color:inherit}
+form.login button{font:inherit;padding:.55rem;border-radius:6px;border:0;background:#0b6e4f;color:#fff;cursor:pointer}
+.banner.bad{background:#b3261e;color:#fff;padding:.5rem 1rem}

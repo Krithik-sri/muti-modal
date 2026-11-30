@@ -1,6 +1,7 @@
 //! vg360-server — the VG360 cascade behind an OpenAI-compatible API.
 //!
-//!     vg360-server serve --bundle bundle/ [--addr 0.0.0.0:8000] [--threads 4]
+//!     vg360-server serve --bundle bundle/ --users users.json [--addr 0.0.0.0:8000] [--threads 4] [--tls-self-signed]
+//!     vg360-server user add|key|list|remove --users users.json ...   # console logins and API keys
 //!     vg360-server frame --bundle bundle/ picture.png [--camera CAM-01] [--t 0.0]
 //!     vg360-server run --config site.toml          # read the cameras too (feature `cameras`, see site.rs)
 //!
@@ -24,8 +25,11 @@ use vg360_engine::vg360_core::imageops::{resize_bilinear, Rgb};
 use vg360_engine::vg360_core::iogp_runtime::fast::Engine as Runtime;
 use vg360_engine::{CameraPipeline, FramePipeline};
 
+mod access;
+mod auth;
 mod console;
 mod evidence;
+mod gate;
 mod live;
 #[cfg(feature = "cameras")]
 mod site;
@@ -77,12 +81,13 @@ pub(crate) struct App {
     pub site: Mutex<SiteInfo>,
     /// last (guard label, mode) per camera, to record changes
     pub guard_seen: Mutex<HashMap<String, (String, String)>>,
-    /// rules whose alerts are recorded but not sounded
-    pub shadow: std::collections::HashSet<String>,
+    /// which rules may sound (approval + MCC); the rest run in shadow
+    pub gate: gate::Gate,
+    pub security: access::Security,
 }
 
 impl App {
-    fn new(engine: Engine, evidence: Evidence, site: SiteInfo, shadow: Vec<String>) -> AppRef {
+    fn new(engine: Engine, evidence: Evidence, site: SiteInfo, gate: gate::Gate, security: access::Security) -> AppRef {
         // provenance of this deployment: rule set and models
         let b = &engine.frame.sh.bundle;
         let models = [("detector", &b.det.model), ("ppe", &b.ppe.model), ("fire", &b.fire.model)]
@@ -90,6 +95,10 @@ impl App {
             .map(|(n, m)| (n.to_string(), evidence::model_sha(&b.path(m)), json!({"file": m, "metrics": b.metrics})))
             .collect();
         evidence.provenance(&engine.config, engine.rule_ids(), models);
+        evidence.camera_event("site", "rule-gate", serde_json::to_value(&gate).unwrap());
+        let armed: Vec<&str> = gate.rows.iter().filter(|r| r.armed).map(|r| r.id.as_str()).collect();
+        eprintln!("rule gate ({}): {} of {} armed {:?}", gate.mode.label(), armed.len(), gate.rows.len(), armed);
+        eprintln!("access: {}", security.describe());
         Arc::new(App {
             engine: Arc::new(Mutex::new(engine)),
             status: Status::default(),
@@ -97,7 +106,8 @@ impl App {
             evidence: Arc::new(evidence),
             site: Mutex::new(site),
             guard_seen: Mutex::new(HashMap::new()),
-            shadow: shadow.into_iter().collect(),
+            gate,
+            security,
         })
     }
 }
@@ -245,7 +255,7 @@ pub(crate) fn process(app: &App, rgb: &Rgb, camera: &str, t: f64) -> Result<Valu
             let track = v["tracks"].as_array().into_iter().flatten().find(|o| o["id"] == subject);
             let extra = json!({"box": track.map(|o| o["box"].clone()), "deck_m": track.map(|o| o["deck_m"].clone()),
                                "guard": guard["status"], "analytics": guard["mode"]});
-            let armed = !app.shadow.contains(e["rule"].as_str().unwrap_or(""));
+            let armed = app.gate.armed(e["rule"].as_str().unwrap_or(""));
             let (incident, sha) = app.evidence.incident(camera, e, extra, &jpg, armed);
             app.live.alert(
                 json!({"t": app.live.started.elapsed().as_secs_f64(), "rule": e["rule"], "camera": camera, "track": subject,
@@ -257,7 +267,7 @@ pub(crate) fn process(app: &App, rgb: &Rgb, camera: &str, t: f64) -> Result<Valu
     Ok(v)
 }
 
-type AppRef = Arc<App>;
+pub(crate) type AppRef = Arc<App>;
 
 async fn chat(axum::Extension(app): axum::Extension<AppRef>, Json(body): Json<Value>) -> Response {
     if body["stream"].as_bool() == Some(true) {
@@ -412,17 +422,26 @@ pub(crate) fn apply_twin(app: &App, v: Value, save: bool) -> Result<Value, Strin
     )
 }
 
+type Page = fn(&App, &auth::Identity) -> String;
+
+fn page(f: Page) -> axum::routing::MethodRouter {
+    use axum::extract::Extension as X;
+    get(move |X(a): X<AppRef>, X(w): X<auth::Identity>| async move { html(f(&a, &w)) })
+}
+
 fn router(app: AppRef) -> Router {
     use axum::extract::Extension as X;
     Router::new()
+        .route("/login", get(access::login_get).post(access::login_post))
+        .route("/logout", post(access::logout))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
         .route("/v1/cameras", get(cameras))
-        .route("/", get(|X(a): X<AppRef>| async move { html(console::overview(&a)) }))
-        .route("/live", get(|X(a): X<AppRef>| async move { html(console::live(&a)) }))
-        .route("/rules", get(|X(a): X<AppRef>| async move { html(console::rules(&a)) }))
-        .route("/twin", get(|X(a): X<AppRef>| async move { html(console::twin(&a)) }))
-        .route("/settings", get(|X(a): X<AppRef>| async move { html(console::settings(&a)) }))
+        .route("/", page(console::overview))
+        .route("/live", page(console::live))
+        .route("/rules", page(console::rules))
+        .route("/twin", page(console::twin))
+        .route("/settings", page(console::settings))
         .route("/app.css", get(|| async { asset("text/css", include_str!("../static/app.css")) }))
         .route("/live.js", get(|| async { asset("text/javascript", include_str!("../static/live.js")) }))
         .route("/twin/index.html", get(|| async { asset("text/html; charset=utf-8", include_str!("../static/twin/index.html")) }))
@@ -434,21 +453,8 @@ fn router(app: AppRef) -> Router {
         .route("/api/cameras/{cam}/reference", post(reference))
         .route("/api/twin", get(twin_get).post(twin_post))
         .layer(axum::extract::DefaultBodyLimit::max(32 << 20))
+        .layer(axum::middleware::from_fn(access::layer))
         .layer(axum::Extension(app))
-}
-
-fn serve(app: Router, addr: &str) -> Result<(), String> {
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
-    rt.block_on(async {
-        let l = tokio::net::TcpListener::bind(addr).await.map_err(|e| format!("{addr}: {e}"))?;
-        eprintln!("vg360-server on http://{addr}  (console /, /live, /rules, /twin, /settings; API /v1/chat/completions, /v1/models, /v1/cameras)");
-        axum::serve(l, app)
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
-            .await
-            .map_err(|e| e.to_string())
-    })
 }
 
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -458,11 +464,12 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 fn load(args: &[String]) -> Result<Engine, String> {
     let dir = arg(args, "--bundle").ok_or("--bundle DIR is required")?;
     let threads = arg(args, "--threads").map(|t| t.parse::<usize>().map_err(|e| format!("--threads: {e}"))).transpose()?;
-    load_bundle(std::path::Path::new(&dir), threads)
+    let rules = arg(args, "--rules-config").map(std::path::PathBuf::from);
+    load_bundle(std::path::Path::new(&dir), threads, rules.as_deref())
 }
 
-fn load_bundle(dir: &std::path::Path, threads: Option<usize>) -> Result<Engine, String> {
-    let (frame, camera) = vg360_engine::load(dir, threads)?;
+fn load_bundle(dir: &std::path::Path, threads: Option<usize>, rules: Option<&std::path::Path>) -> Result<Engine, String> {
+    let (frame, camera) = vg360_engine::load_with(dir, threads, rules)?;
     let b = &frame.sh.bundle;
     let model_id = format!(
         "vg360-merged-det_{}-ppe_{}-fire_{}",
@@ -474,9 +481,112 @@ fn load_bundle(dir: &std::path::Path, threads: Option<usize>) -> Result<Engine, 
     Ok(Engine { frame, camera, runtimes: HashMap::new(), config, model_id })
 }
 
+/// The approval + MCC gate over the rules the engine runs. Validation defaults to the bundle's
+/// `validation.json` (the notebook's held-out MCC per rule); without one nothing is validated.
+fn make_gate(e: &Engine, validation: Option<std::path::PathBuf>, mode: &str, shadow: &[String]) -> Result<gate::Gate, String> {
+    let mode = gate::GateMode::parse(mode)?;
+    let path = validation.or_else(|| Some(e.frame.sh.bundle.path("validation.json")).filter(|p| p.exists()));
+    let text = path.as_ref().map(|p| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))).transpose()?;
+    let known = e.rule_ids();
+    if let Some(bad) = shadow.iter().find(|r| !known.contains(r)) {
+        return Err(format!("[alerts] shadow: no rule {bad:?} (rules: {})", known.join(", ")));
+    }
+    gate::Gate::new(&e.config, text.as_deref(), mode, shadow)
+}
+
+struct AccessCfg {
+    users: Option<std::path::PathBuf>,
+    auth_off: bool,
+    cert: Option<std::path::PathBuf>,
+    key: Option<std::path::PathBuf>,
+    self_signed: bool,
+    names: Vec<String>,
+    state: std::path::PathBuf,
+}
+
+fn make_security(c: AccessCfg) -> Result<access::Security, String> {
+    let users = match (&c.users, c.auth_off) {
+        (_, true) => None,
+        (Some(p), false) => {
+            let u = auth::UsersFile::load(p)?;
+            if u.users.is_empty() && u.api_keys.is_empty() {
+                return Err(format!("{}: no users yet (vg360-server user add --users {} --name ... --role admin)", p.display(), p.display()));
+            }
+            Some(u)
+        }
+        (None, false) => {
+            return Err("the console needs logins: give a users file ([http] users / --users; make one with `vg360-server user add`), or turn authentication off for lab use ([http] auth = \"off\" / --no-auth)".into())
+        }
+    };
+    let tls = match (c.cert, c.key, c.self_signed) {
+        (Some(cert), Some(key), _) => Some((cert, key)),
+        (None, None, true) => Some(auth::self_signed(&c.state.join("tls"), &c.names)?),
+        (None, None, false) => None,
+        _ => return Err("TLS needs both a certificate and a key (tls_cert + tls_key), or tls_self_signed".into()),
+    };
+    Ok(access::Security { auth: auth::Auth::new(users, tls.is_some()), tls })
+}
+
+fn read_password() -> Result<String, String> {
+    if let Ok(p) = std::env::var("VG360_PASSWORD") {
+        return Ok(p);
+    }
+    eprint!("password (at least 12 characters; or set VG360_PASSWORD): ");
+    let mut l = String::new();
+    std::io::stdin().read_line(&mut l).map_err(|e| e.to_string())?;
+    Ok(l.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// `vg360-server user add|key|list|remove --users FILE ...`
+fn user_cmd(args: &[String]) -> Result<(), String> {
+    let path = std::path::PathBuf::from(arg(args, "--users").ok_or("--users FILE is required")?);
+    let mut f = if path.exists() { auth::UsersFile::load(&path)? } else { auth::UsersFile::default() };
+    let name = || arg(args, "--name").ok_or("--name is required");
+    let roles: Vec<auth::Role> =
+        args.windows(2).filter(|w| w[0] == "--role").map(|w| auth::Role::parse(&w[1])).collect::<Result<_, _>>()?;
+    match args.get(2).map(String::as_str) {
+        Some("add") => {
+            let n = name()?;
+            if roles.is_empty() {
+                return Err("give at least one --role (viewer, operator, engineer, admin)".into());
+            }
+            if roles.contains(&auth::Role::Api) {
+                return Err("`api` is for keys: vg360-server user key --name ...".into());
+            }
+            f.set_user(&n, roles, &read_password()?)?;
+            f.save(&path)?;
+            eprintln!("user {n} saved in {}", path.display());
+        }
+        Some("key") => {
+            let n = name()?;
+            let role = roles.first().copied().unwrap_or(auth::Role::Api);
+            let k = f.add_key(&n, role);
+            f.save(&path)?;
+            eprintln!("API key {n} ({role:?}) saved as its SHA-256 in {}; it is shown only now:", path.display());
+            println!("{k}");
+        }
+        Some("remove") => {
+            let n = name()?;
+            f.users.retain(|u| u.name != n);
+            f.api_keys.retain(|k| k.name != n);
+            f.save(&path)?;
+        }
+        Some("list") => {
+            for u in &f.users {
+                println!("user {}  {:?}", u.name, u.roles);
+            }
+            for k in &f.api_keys {
+                println!("key  {}  {:?}", k.name, k.role);
+            }
+        }
+        _ => return Err("vg360-server user add|key|list|remove --users FILE [--name NAME] [--role ROLE ...]".into()),
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "usage: vg360-server serve --bundle DIR [--addr 0.0.0.0:8000] [--threads N] [--state DIR]\n       vg360-server frame --bundle DIR IMAGE [--camera ID] [--t SECONDS]\n       vg360-server run --config site.toml   (built with the `cameras` feature)";
+    let usage = "usage: vg360-server serve --bundle DIR (--users FILE | --no-auth) [--addr 0.0.0.0:8000] [--threads N] [--state DIR]\n                    [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--gate approval+mcc|mcc|off] [--validation FILE] [--rules-config FILE]\n       vg360-server user add|key|list|remove --users FILE [--name NAME] [--role ROLE ...]\n       vg360-server frame --bundle DIR IMAGE [--camera ID] [--t SECONDS]\n       vg360-server run --config site.toml   (built with the `cameras` feature)";
     let run = || -> Result<(), String> {
         match args.get(1).map(String::as_str) {
             Some("serve") => {
@@ -493,15 +603,47 @@ fn main() {
                     guard: false,
                     guard_text: "off: frames are pushed over the API (run --config site.toml for cameras with the guard)".into(),
                 };
-                let app = App::new(e, ev, site, vec![]);
+                let g = make_gate(
+                    &e,
+                    arg(&args, "--validation").map(Into::into),
+                    &arg(&args, "--gate").unwrap_or_else(|| "approval+mcc".into()),
+                    &[],
+                )?;
+                let sec = make_security(AccessCfg {
+                    users: arg(&args, "--users").map(Into::into),
+                    auth_off: args.iter().any(|a| a == "--no-auth"),
+                    cert: arg(&args, "--tls-cert").map(Into::into),
+                    key: arg(&args, "--tls-key").map(Into::into),
+                    self_signed: args.iter().any(|a| a == "--tls-self-signed"),
+                    names: vec![],
+                    state: state.clone(),
+                })?;
+                let tls = sec.tls.clone();
+                let app = App::new(e, ev, site, g, sec);
                 let addr = arg(&args, "--addr").unwrap_or_else(|| "0.0.0.0:8000".into());
-                serve(router(app), &addr)
+                access::serve(router(app), &addr, tls)
             }
             #[cfg(feature = "cameras")]
             Some("run") => {
                 let path = arg(&args, "--config").ok_or("run needs --config site.toml")?;
                 let (cfg, cams, sites) = site::load(std::path::Path::new(&path))?;
-                let mut e = load_bundle(&cfg.bundle, cfg.threads)?;
+                let mut e = load_bundle(&cfg.bundle, cfg.threads, cfg.rules.config.as_deref())?;
+                let g = make_gate(&e, cfg.rules.validation.clone(), &cfg.rules.gate, &cfg.alerts.shadow)?;
+                let auth_off = match cfg.http.auth.as_str() {
+                    "on" => false,
+                    "off" => true,
+                    o => return Err(format!("[http] auth = {o:?}: use \"on\" or \"off\"")),
+                };
+                let sec = make_security(AccessCfg {
+                    users: cfg.http.users.clone(),
+                    auth_off,
+                    cert: cfg.http.tls_cert.clone(),
+                    key: cfg.http.tls_key.clone(),
+                    self_signed: cfg.http.tls_self_signed,
+                    names: cfg.http.tls_names.clone(),
+                    state: cfg.state_dir.clone().unwrap(),
+                })?;
+                let tls = sec.tls.clone();
                 let gcfg = site::guard_cfg(&cfg);
                 let guard_text = match &gcfg {
                     Some(g) => format!("on: measured every {} frames against a reference of {} frames (kept in {}); compensates up to {:.0}% shift, {:.1} deg, {:.0}% zoom with at least {} matched points; larger moves, blocked or lost views pause analytics",
@@ -537,7 +679,7 @@ fn main() {
                     guard: gcfg.is_some(),
                     guard_text,
                 };
-                let app = App::new(e, ev, info, cfg.alerts.shadow.clone());
+                let app = App::new(e, ev, info, g, sec);
                 // the twin applied in the console last time, else the one named in site.toml
                 let saved = state.join("twin.json");
                 let twin_file = if saved.exists() { Some(saved) } else { cfg.twin.clone() };
@@ -549,8 +691,9 @@ fn main() {
                     eprintln!("Rig Twin {}: {r}", p.display());
                 }
                 let _cams = site::run(&cfg, cams, app.clone())?;
-                serve(router(app), &cfg.http.addr)
+                access::serve(router(app), &cfg.http.addr, tls)
             }
+            Some("user") => user_cmd(&args),
             Some("frame") => {
                 let mut eng = load(&args)?;
                 let path = args
@@ -562,6 +705,7 @@ fn main() {
                             && Some(*a) != arg(&args, "--camera").as_ref()
                             && Some(*a) != arg(&args, "--t").as_ref()
                             && Some(*a) != arg(&args, "--threads").as_ref()
+                            && Some(*a) != arg(&args, "--rules-config").as_ref()
                     })
                     .ok_or(usage)?;
                 let img = image::open(path).map_err(|e| format!("{path}: {e}"))?.to_rgb8();
