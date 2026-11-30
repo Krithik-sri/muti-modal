@@ -15,8 +15,8 @@ serde_json = "1"
 # C ABI symbols (iogp_*). Its only difference from main (ae8e820) is rust-version 1.98 instead of 1.97.
 iogp-runtime = { git = "https://github.com/dhaneshkk/test1_logpeditor", rev = "eaf4b262493e54870ab8c91e144bc13d393c1645" }
 # ByteTrack + Kalman + regions for the engine; GStreamer cameras + ONVIF for the server's `run` (features
-# `cameras` / `onvif` of vg360-server). rev = tamserve-boxes branch colour-frames (`colour = true` cameras).
-tamserve-boxes = { git = "https://github.com/dhaneshkk/tamserve-boxes", rev = "8603889aee7d5b68b5bfb9b61f7787358c3e9371", default-features = false }
+# `cameras` / `onvif` of vg360-server). rev = tamserve-boxes main after PR #12 (`colour = true` cameras).
+tamserve-boxes = { git = "https://github.com/dhaneshkk/tamserve-boxes", rev = "0650c99e081dd93e2c7f61b3f6801261914ab5db", default-features = false }
 openvino = { version = "0.11.1", features = ["runtime-linking"] }
 
 [profile.release]

@@ -2265,7 +2265,7 @@ dependencies = [
 [[package]]
 name = "tamserve-boxes"
 version = "0.1.0"
-source = "git+https://github.com/dhaneshkk/tamserve-boxes?rev=8603889aee7d5b68b5bfb9b61f7787358c3e9371#8603889aee7d5b68b5bfb9b61f7787358c3e9371"
+source = "git+https://github.com/dhaneshkk/tamserve-boxes?rev=0650c99e081dd93e2c7f61b3f6801261914ab5db#0650c99e081dd93e2c7f61b3f6801261914ab5db"
 dependencies = [
  "chrono",
  "fearless_simd",
@@ -2665,7 +2665,7 @@ dependencies = [
 [[package]]
 name = "vg360-scenegraph"
 version = "0.1.0"
-source = "git+https://github.com/dhaneshkk/tamserve-boxes?rev=8603889aee7d5b68b5bfb9b61f7787358c3e9371#8603889aee7d5b68b5bfb9b61f7787358c3e9371"
+source = "git+https://github.com/dhaneshkk/tamserve-boxes?rev=0650c99e081dd93e2c7f61b3f6801261914ab5db#0650c99e081dd93e2c7f61b3f6801261914ab5db"
 dependencies = [
  "iogp-runtime",
  "serde",
