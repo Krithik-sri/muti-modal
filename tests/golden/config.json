@@ -1,0 +1,286 @@
+{
+ "schema": "iogp-alert-rules/v1",
+ "agent": "VisionGuard",
+ "timing": {
+  "grace_seconds": 0.7,
+  "cooldown_seconds": 3.0
+ },
+ "rules": [
+  {
+   "id": "HELMET_RA",
+   "lsr": {
+    "id": 8,
+    "name": "Work Authorisation"
+   },
+   "text": "If a worker is in a restricted-area and does not wear a helmet for at least 3 seconds then VisionGuard raises a high work-authorisation-alert for the worker.",
+   "alert": {
+    "severity": "high",
+    "subject": "W",
+    "type": "work-authorisation-alert"
+   },
+   "entities": [
+    {
+     "var": "W",
+     "kind": "class",
+     "noun": "worker",
+     "detector": "person",
+     "human": true,
+     "scope": "outer",
+     "min_count": null
+    },
+    {
+     "var": "Z",
+     "kind": "zone",
+     "noun": "restricted-area",
+     "scope": "outer",
+     "min_count": null
+    },
+    {
+     "var": "H",
+     "kind": "class",
+     "noun": "helmet",
+     "detector": "hardhat",
+     "human": false,
+     "scope": "negated",
+     "min_count": null
+    }
+   ],
+   "conditions": [
+    {
+     "type": "spatial",
+     "relation": "in",
+     "detector": "inside_polygon",
+     "subject": "W",
+     "object": "Z",
+     "negated": false,
+     "min_seconds": null
+    },
+    {
+     "type": "association",
+     "relation": "wear",
+     "detector": "ppe_association",
+     "subject": "W",
+     "object": "H",
+     "negated": true,
+     "min_seconds": 3.0
+    }
+   ],
+   "readback": [
+    "VisionGuard raises a high Work Authorisation alert (IOGP Life-Saving Rule 8) about the worker when:",
+    "the worker is in the restricted-area",
+    "the worker is not seen wearing a helmet for at least 3 seconds"
+   ],
+   "fol": "fof(helmet_ra, axiom, ! [T, W, Z] : ( ( person(W) & restricted_area(Z) & in(W, Z, T) & ! [S] : (within(S, T, 3) => ~ (? [H] : (hardhat(H) & wear(W, H, S)))) ) => alert(work_authorisation, high, W, T) ))."
+  },
+  {
+   "id": "NEAR_FORKLIFT",
+   "lsr": {
+    "id": 6,
+    "name": "Line of Fire"
+   },
+   "text": "If a worker is near a forklift for at least 2 seconds then VisionGuard raises a high line-of-fire-alert for the worker.",
+   "alert": {
+    "severity": "high",
+    "subject": "W",
+    "type": "line-of-fire-alert"
+   },
+   "entities": [
+    {
+     "var": "W",
+     "kind": "class",
+     "noun": "worker",
+     "detector": "person",
+     "human": true,
+     "scope": "outer",
+     "min_count": null
+    },
+    {
+     "var": "V",
+     "kind": "class",
+     "noun": "forklift",
+     "detector": "forklift",
+     "human": false,
+     "scope": "inner",
+     "min_count": null
+    }
+   ],
+   "conditions": [
+    {
+     "type": "spatial",
+     "relation": "near",
+     "detector": "within_distance",
+     "metres": 4.0,
+     "subject": "W",
+     "object": "V",
+     "negated": false,
+     "min_seconds": 2.0
+    }
+   ],
+   "readback": [
+    "VisionGuard raises a high Line of Fire alert (IOGP Life-Saving Rule 6) about the worker when:",
+    "the worker is near a forklift (within 4 m) for at least 2 seconds"
+   ],
+   "fol": "fof(lsr6_near_forklift, axiom, ! [T, W] : ( ( person(W) & ! [S] : (within(S, T, 2) => ? [V] : (forklift(V) & near(W, V, S))) ) => alert(line_of_fire, high, W, T) ))."
+  },
+  {
+   "id": "VEST_RA",
+   "lsr": {
+    "id": 8,
+    "name": "Work Authorisation"
+   },
+   "text": "If a worker is in a restricted-area and does not wear a vest for at least 3 seconds then VisionGuard raises a high work-authorisation-alert for the worker.",
+   "alert": {
+    "severity": "high",
+    "subject": "W",
+    "type": "work-authorisation-alert"
+   },
+   "entities": [
+    {
+     "var": "W",
+     "kind": "class",
+     "noun": "worker",
+     "detector": "person",
+     "human": true,
+     "scope": "outer",
+     "min_count": null
+    },
+    {
+     "var": "Z",
+     "kind": "zone",
+     "noun": "restricted-area",
+     "scope": "outer",
+     "min_count": null
+    },
+    {
+     "var": "V",
+     "kind": "class",
+     "noun": "vest",
+     "detector": "hi_vis_vest",
+     "human": false,
+     "scope": "negated",
+     "min_count": null
+    }
+   ],
+   "conditions": [
+    {
+     "type": "spatial",
+     "relation": "in",
+     "detector": "inside_polygon",
+     "subject": "W",
+     "object": "Z",
+     "negated": false,
+     "min_seconds": null
+    },
+    {
+     "type": "association",
+     "relation": "wear",
+     "detector": "ppe_association",
+     "subject": "W",
+     "object": "V",
+     "negated": true,
+     "min_seconds": 3.0
+    }
+   ],
+   "readback": [
+    "VisionGuard raises a high Work Authorisation alert (IOGP Life-Saving Rule 8) about the worker when:",
+    "the worker is in the restricted-area",
+    "the worker is not seen wearing a vest for at least 3 seconds"
+   ],
+   "fol": "fof(vest_ra, axiom, ! [T, W, Z] : ( ( person(W) & restricted_area(Z) & in(W, Z, T) & ! [S] : (within(S, T, 3) => ~ (? [V] : (hi_vis_vest(V) & wear(W, V, S)))) ) => alert(work_authorisation, high, W, T) ))."
+  },
+  {
+   "id": "FIRE_DECK",
+   "lsr": {
+    "id": 5,
+    "name": "Hot Work"
+   },
+   "text": "If a flame is in an exclusion-zone for at least 1 second then VisionGuard raises a critical hot-work-alert for the flame.",
+   "alert": {
+    "severity": "critical",
+    "subject": "F",
+    "type": "hot-work-alert"
+   },
+   "entities": [
+    {
+     "var": "F",
+     "kind": "class",
+     "noun": "flame",
+     "detector": "flame",
+     "human": false,
+     "scope": "outer",
+     "min_count": null
+    },
+    {
+     "var": "Z",
+     "kind": "zone",
+     "noun": "exclusion-zone",
+     "scope": "outer",
+     "min_count": null
+    }
+   ],
+   "conditions": [
+    {
+     "type": "spatial",
+     "relation": "in",
+     "detector": "inside_polygon",
+     "subject": "F",
+     "object": "Z",
+     "negated": false,
+     "min_seconds": 1.0
+    }
+   ],
+   "readback": [
+    "VisionGuard raises a critical Hot Work alert (IOGP Life-Saving Rule 5) about the flame when:",
+    "the flame is in the exclusion-zone for at least 1 second"
+   ],
+   "fol": "fof(fire_deck, axiom, ! [T, F, Z] : ( ( flame(F) & exclusion_zone(Z) & ! [S] : (within(S, T, 1) => in(F, Z, S)) ) => alert(hot_work, critical, F, T) ))."
+  },
+  {
+   "id": "SMOKE_DECK",
+   "lsr": {
+    "id": 5,
+    "name": "Hot Work"
+   },
+   "text": "If a smoke is in an exclusion-zone for at least 1 second then VisionGuard raises a high hot-work-alert for the smoke.",
+   "alert": {
+    "severity": "high",
+    "subject": "F",
+    "type": "hot-work-alert"
+   },
+   "entities": [
+    {
+     "var": "F",
+     "kind": "class",
+     "noun": "smoke",
+     "detector": "smoke",
+     "human": false,
+     "scope": "outer",
+     "min_count": null
+    },
+    {
+     "var": "Z",
+     "kind": "zone",
+     "noun": "exclusion-zone",
+     "scope": "outer",
+     "min_count": null
+    }
+   ],
+   "conditions": [
+    {
+     "type": "spatial",
+     "relation": "in",
+     "detector": "inside_polygon",
+     "subject": "F",
+     "object": "Z",
+     "negated": false,
+     "min_seconds": 1.0
+    }
+   ],
+   "readback": [
+    "VisionGuard raises a high Hot Work alert (IOGP Life-Saving Rule 5) about the smoke when:",
+    "the smoke is in the exclusion-zone for at least 1 second"
+   ],
+   "fol": "fof(smoke_deck, axiom, ! [T, F, Z] : ( ( smoke(F) & exclusion_zone(Z) & ! [S] : (within(S, T, 1) => in(F, Z, S)) ) => alert(hot_work, high, F, T) ))."
+  }
+ ]
+}

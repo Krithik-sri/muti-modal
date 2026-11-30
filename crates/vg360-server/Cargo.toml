@@ -1,0 +1,19 @@
+[package]
+name = "vg360-server"
+description = "VG360 inference server: OpenAI-compatible GET /v1/models and POST /v1/chat/completions over the OpenVINO frame and camera pipelines, plus a one-shot CLI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "vg360-server"
+path = "src/main.rs"
+
+[dependencies]
+vg360-engine = { path = "../vg360-engine" }
+serde.workspace = true
+serde_json.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
