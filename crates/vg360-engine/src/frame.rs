@@ -10,7 +10,7 @@ use vg360_core::adapter::Obj;
 use vg360_core::bundle::Bundle;
 use vg360_core::decode::{Det, Head};
 use vg360_core::filter::soft_symbolic_filter;
-use vg360_core::fusion::{build_merged_frame, Merged, Ppe, Uncertain};
+use vg360_core::fusion::{build_merged_frame, Extras, Merged, Ppe, Uncertain};
 use vg360_core::geometry::Zone;
 use vg360_core::imageops::{crop_rgb, frame_windows, luma, push_chw, win_starts, Rgb};
 use vg360_core::motion::win_moved;
@@ -40,6 +40,8 @@ pub struct PpeOut {
     pub helmet_sources: BTreeMap<&'static str, String>,
     pub p_hardhat: Vec<f32>,
     pub p_vest: Vec<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goggles: Option<Tri>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -90,12 +92,17 @@ impl Shared {
         }
         let lg = self.models.ppe.infer(&x, boxes.len())?;
         let per = lg.len() / boxes.len();
-        let (ch, cv) = (&self.bundle.ppe.cal["hardhat"], &self.bundle.ppe.cal["vest"]);
+        let p = &self.bundle.ppe;
+        let head = |name: &str| p.heads.iter().position(|h| h == name).filter(|_| p.cal.contains_key(name));
+        let (ih, iv, ig) =
+            (head("hardhat").ok_or("bundle: no hardhat head")?, head("vest").ok_or("bundle: no vest head")?, head("goggles"));
         Ok((0..boxes.len())
             .map(|i| {
                 let r = &lg[i * per..(i + 1) * per];
-                let (ph, pv) = (softmax_t(&r[0..3], ch.t), softmax_t(&r[3..6], cv.t));
-                (Ppe { hardhat: ppe_state(&ph, ch), vest: ppe_state(&pv, cv) }, ph, pv)
+                let probs = |k: usize, name: &str| softmax_t(&r[3 * k..3 * k + 3], p.cal[name].t);
+                let (ph, pv) = (probs(ih, "hardhat"), probs(iv, "vest"));
+                let goggles = ig.map(|k| ppe_state(&probs(k, "goggles"), &p.cal["goggles"]));
+                (Ppe { hardhat: ppe_state(&ph, &p.cal["hardhat"]), vest: ppe_state(&pv, &p.cal["vest"]), goggles }, ph, pv)
             })
             .collect())
     }
@@ -128,6 +135,8 @@ impl Shared {
 
 pub struct FramePipeline {
     pub sh: Shared,
+    /// site signals sent to the rules (also used for `under` a suspended load)
+    pub signals: Vec<String>,
     zones: Vec<Zone>,
     cams: HashMap<String, TileCache>,
 }
@@ -139,7 +148,7 @@ fn ms(t: Instant) -> f64 {
 impl FramePipeline {
     pub fn new(sh: Shared) -> Result<FramePipeline> {
         let zones = sh.bundle.frame_zones()?;
-        Ok(FramePipeline { sh, zones, cams: HashMap::new() })
+        Ok(FramePipeline { sh, signals: Vec::new(), zones, cams: HashMap::new() })
     }
 
     pub fn reset(&mut self, camera: &str) {
@@ -217,7 +226,20 @@ impl FramePipeline {
         let objs: Vec<Obj> = kept.iter().enumerate().map(|(k, d)| Obj { id: obj_id(d.cls, k), cls: d.cls, b: d.b }).collect();
         let ppe: Vec<(String, Ppe)> = (0..np).map(|k| (objs[k].id.clone(), states[k].0.clone())).collect();
         let rescued: HashSet<String> = (0..np).filter(|&k| kept[k].boosted.is_some()).map(|k| objs[k].id.clone()).collect();
-        let fz = build_merged_frame(&objs, &ppe, &tiles, &self.zones, &b.geometry, &self.sh.merged, camera, t, &rescued);
+        let mut geometry = b.geometry.clone();
+        geometry.zone_near = self.sh.merged.zone_near.clone();
+        let fz = build_merged_frame(
+            &objs,
+            &ppe,
+            &tiles,
+            &self.zones,
+            &geometry,
+            &self.sh.merged,
+            camera,
+            t,
+            &rescued,
+            &Extras { signals: self.signals.clone(), ..Default::default() },
+        );
         let decision = route(&fz.frame, &fz.unc, &self.sh.merged.rules, self.sh.merged.route_cap);
         tm.insert("symbolic_ms", ms(t3));
         tm.insert("total_ms", ms(t0));
@@ -235,6 +257,7 @@ impl FramePipeline {
                         .collect(),
                     p_hardhat: s.1.clone(),
                     p_vest: s.2.clone(),
+                    goggles: s.0.goggles,
                 },
             );
         }
