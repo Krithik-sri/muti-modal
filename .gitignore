@@ -1,0 +1,7 @@
+/target
+/bundle
+*.bin
+*.xml
+!tests/golden/**
+__pycache__/
+.ipynb_checkpoints/
