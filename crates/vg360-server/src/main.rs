@@ -2,6 +2,7 @@
 //!
 //!     vg360-server serve --bundle bundle/ [--addr 0.0.0.0:8000] [--threads 4]
 //!     vg360-server frame --bundle bundle/ picture.png [--camera CAM-01] [--t 0.0]
+//!     vg360-server run --config site.toml          # read the cameras too (feature `cameras`, see site.rs)
 //!
 //! POST /v1/chat/completions: the last user message's first `image_url` (a data: URL, PNG or JPEG) is
 //! the colour frame; body extras `camera` (default "CAM-SYN") and `t` (seconds; default: now). Pictures
@@ -24,7 +25,10 @@ use vg360_engine::vg360_core::imageops::{resize_bilinear, Rgb};
 use vg360_engine::vg360_core::iogp_runtime::fast::Engine as Runtime;
 use vg360_engine::{CameraPipeline, FramePipeline};
 
-struct Engine {
+#[cfg(feature = "cameras")]
+mod site;
+
+pub(crate) struct Engine {
     frame: FramePipeline,
     camera: CameraPipeline,
     runtimes: HashMap<String, Runtime>,
@@ -32,9 +36,10 @@ struct Engine {
     model_id: String,
 }
 
-type Shared = Arc<Mutex<Engine>>;
+pub(crate) type Shared = Arc<Mutex<Engine>>;
+type Status = Arc<Mutex<std::collections::BTreeMap<String, Value>>>;
 
-fn now() -> f64 {
+pub(crate) fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
@@ -78,7 +83,7 @@ fn rule_status(d: &Value) -> (Vec<Value>, Vec<Value>) {
 }
 
 impl Engine {
-    fn analyse(&mut self, rgb: Rgb, camera: &str, t: f64) -> Result<Value, String> {
+    pub(crate) fn analyse(&mut self, rgb: Rgb, camera: &str, t: f64) -> Result<Value, String> {
         let img = self.frame.sh.bundle.det.img;
         let (w32, h32) = (rgb.w / 32 * 32, rgb.h / 32 * 32);
         if w32 > img && h32 > img {
@@ -160,6 +165,35 @@ async fn chat(State(e): State<Shared>, Json(body): Json<Value>) -> Response {
     }
 }
 
+async fn cameras(axum::Extension(st): axum::Extension<Status>) -> Json<Value> {
+    Json(
+        json!({"object": "list", "data": st.lock().unwrap().iter().map(|(k, v)| json!({"camera": k, "status": v})).collect::<Vec<_>>()}),
+    )
+}
+
+fn router(eng: Shared, status: Status) -> Router {
+    Router::new()
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(chat))
+        .route("/v1/cameras", get(cameras))
+        .layer(axum::Extension(status))
+        .with_state(eng)
+}
+
+fn serve(app: Router, addr: &str) -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
+    rt.block_on(async {
+        let l = tokio::net::TcpListener::bind(addr).await.map_err(|e| format!("{addr}: {e}"))?;
+        eprintln!("vg360-server on http://{addr}  (GET /v1/models, POST /v1/chat/completions, GET /v1/cameras)");
+        axum::serve(l, app)
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await
+            .map_err(|e| e.to_string())
+    })
+}
+
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
 }
@@ -167,7 +201,11 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 fn load(args: &[String]) -> Result<Engine, String> {
     let dir = arg(args, "--bundle").ok_or("--bundle DIR is required")?;
     let threads = arg(args, "--threads").map(|t| t.parse::<usize>().map_err(|e| format!("--threads: {e}"))).transpose()?;
-    let (frame, camera) = vg360_engine::load(&dir, threads)?;
+    load_bundle(std::path::Path::new(&dir), threads)
+}
+
+fn load_bundle(dir: &std::path::Path, threads: Option<usize>) -> Result<Engine, String> {
+    let (frame, camera) = vg360_engine::load(dir, threads)?;
     let b = &frame.sh.bundle;
     let model_id = format!(
         "vg360-merged-det_{}-ppe_{}-fire_{}",
@@ -181,25 +219,26 @@ fn load(args: &[String]) -> Result<Engine, String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "usage: vg360-server serve --bundle DIR [--addr 0.0.0.0:8000] [--threads N]\n       vg360-server frame --bundle DIR IMAGE [--camera ID] [--t SECONDS]";
+    let usage = "usage: vg360-server serve --bundle DIR [--addr 0.0.0.0:8000] [--threads N]\n       vg360-server frame --bundle DIR IMAGE [--camera ID] [--t SECONDS]\n       vg360-server run --config site.toml   (built with the `cameras` feature)";
     let run = || -> Result<(), String> {
         match args.get(1).map(String::as_str) {
             Some("serve") => {
                 let eng = Arc::new(Mutex::new(load(&args)?));
                 let addr = arg(&args, "--addr").unwrap_or_else(|| "0.0.0.0:8000".into());
-                let app =
-                    Router::new().route("/v1/models", get(models)).route("/v1/chat/completions", post(chat)).with_state(eng);
-                let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
-                rt.block_on(async {
-                    let l = tokio::net::TcpListener::bind(&addr).await.map_err(|e| format!("{addr}: {e}"))?;
-                    eprintln!("vg360-server on http://{addr}  (GET /v1/models, POST /v1/chat/completions)");
-                    axum::serve(l, app)
-                        .with_graceful_shutdown(async {
-                            let _ = tokio::signal::ctrl_c().await;
-                        })
-                        .await
-                        .map_err(|e| e.to_string())
-                })
+                serve(router(eng, Status::default()), &addr)
+            }
+            #[cfg(feature = "cameras")]
+            Some("run") => {
+                let path = arg(&args, "--config").ok_or("run needs --config site.toml")?;
+                let (cfg, cams, sites) = site::load(std::path::Path::new(&path))?;
+                let mut e = load_bundle(&cfg.bundle, cfg.threads)?;
+                for (name, s) in sites {
+                    e.camera.set_site(&name, s);
+                }
+                let eng = Arc::new(Mutex::new(e));
+                let status = Status::default();
+                let _cams = site::run(&cfg, cams, eng.clone(), status.clone())?;
+                serve(router(eng, status), &cfg.http.addr)
             }
             Some("frame") => {
                 let mut eng = load(&args)?;

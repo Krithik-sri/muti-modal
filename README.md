@@ -85,6 +85,45 @@ sources, tiles, uncertain facts, `runtime_events` from iogp-runtime, and per-sta
 (rounded down to multiples of 32) both exceed 128 go through the camera pipeline; others are resized to 128.
 Send each camera's frames in time order with `t` in seconds: the runtime is stateful per camera.
 
+## Cameras
+
+`vg360-server run --config site.toml` reads the cameras itself, through tamserve-boxes' camera sources
+(GStreamer, reconnects with backoff, stall detection, ONVIF stream lookup, passwords kept out of URLs and
+logs) with `colour = true`, so the PPE and fire/smoke classifiers get colour frames and the tracker gets
+their luma. Each camera's newest frame goes through the camera pipeline `fps` times a second; alerts from
+the per-camera iogp-runtime are logged, appended to `[alerts] jsonl`, and shown with each camera's health
+on `GET /v1/cameras`. The OpenAI-compatible API keeps working alongside.
+
+```toml
+bundle = "bundle"
+threads = 4
+fps = 5.0
+[http]
+addr = "0.0.0.0:8000"
+[decode]                      # tamserve-boxes' [decode]
+width = 768                   # sides must be multiples of 32
+height = 448
+[alerts]
+jsonl = "/var/lib/vg360/alerts.jsonl"
+
+[[camera]]
+name = "RIG7-CAM03"
+url = "rtsp://10.0.0.21:554/Streaming/Channels/102"   # or: onvif = "10.0.0.21"  (stream defaults to "colour")
+user = "viewer"
+password_file = "/etc/vg360/secrets/cam03"            # mode 600, or password_env = "CAM03_PASSWORD"
+px_per_metre = 14.0                                   # this camera's floor scale for `near` (default: the bundle's)
+[[camera.zone]]                                       # this camera's zones, in its (scaled) frame pixels
+id = "Deck-East"
+noun = "restricted-area"
+poly = [[420, 160], [745, 160], [745, 434], [420, 434]]
+```
+
+`tamserve-boxes onvif --user viewer --password-file …` lists the cameras on the network and their streams.
+Building with cameras needs GStreamer's development files (`libgstreamer1.0-dev
+libgstreamer-plugins-base1.0-dev`) and, at run time, its decoders (`gstreamer1.0-plugins-good/-bad`,
+`gstreamer1.0-libav`); `--no-default-features` builds the server without them (`serve` / `frame` only).
+Cameras are processed one after another on one thread; for many cameras, batch them per round.
+
 ## Parity tests
 
 * `cargo test -p vg360-core` replays `tests/golden/*.json`: geometry and certificates, decode + NMS + soft
