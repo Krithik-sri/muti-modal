@@ -5,6 +5,7 @@
 //! NMS-ed here and joined with `regions::join` -> PPE per TRACK (cached, staggered refresh) -> gated
 //! fire/smoke tiles (round-robin) -> fusion -> routing -> iogp-runtime per camera.
 use crate::frame::{PpeOut, Shared};
+use crate::guard::{apply, CamGuard, GuardCfg, GuardOut, Mode, I3};
 use crate::ov::{OvModel, Result};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -13,6 +14,7 @@ use tamserve_boxes::regions::{self, Regions, Square};
 use tamserve_boxes::{BoxTracker, Detect, Finds, GrayFrame, LookEvery, TrackerOptions};
 use vg360_core::adapter::Obj;
 use vg360_core::bundle::Bundle;
+use vg360_core::deck::{mul3, DeckMap, M3};
 use vg360_core::decode::Head;
 use vg360_core::fusion::build_merged_frame;
 use vg360_core::fusion::Ppe;
@@ -133,6 +135,11 @@ pub struct Track {
     #[serde(rename = "box")]
     pub b: [i64; 4],
     pub score: f32,
+    /// zones the track's foot is in (this frame's certified `in` facts, uncertain ones excluded)
+    pub inside: Vec<String>,
+    /// foot point on the deck, metres (calibrated cameras only)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deck_m: Option<[f64; 2]>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -147,13 +154,39 @@ pub struct CameraResult {
     pub full_pass: bool,
     pub tiles_classified: usize,
     pub timing: BTreeMap<&'static str, f64>,
+    /// camera guard (when enabled): status, analytics mode, measured shift, guidance
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guard: Option<GuardOut>,
 }
 
-/// A camera's own site: its zone polygons (frame pixels) and its floor scale.
-#[derive(Clone, Debug)]
+/// A camera's own site.
+///
+/// * Image zones: `zones` are polygons in frame pixels, `near` uses `px_per_metre`.
+/// * Calibrated: `camera` is its deck model (at its calibration resolution `(w, h)`, e.g. from the Rig
+///   Twin) and `zones` are deck polygons in **millimetres**; `in` and `near` are measured on the deck.
+#[derive(Clone, Debug, Default)]
 pub struct CameraSite {
     pub zones: Vec<Zone>,
     pub px_per_metre: Option<f64>,
+    pub camera: Option<(vg360_geom::camera::Camera, (u32, u32))>,
+}
+
+/// Pixel -> deck-metre homography of a pinhole camera over a flat deck (`vg360_geom::camera::Camera::ground`
+/// in homogeneous form), for frames `sx`, `sy` times the calibration resolution.
+pub fn deck_homography(cam: &vg360_geom::camera::Camera, sx: f64, sy: f64) -> M3 {
+    let c = cam;
+    // the world ray is affine in the calibration pixel (u, v): w = A [u, v, 1]
+    let (r0, ru, rv) = (c.ray(0.0, 0.0), c.ray(1.0, 0.0), c.ray(0.0, 1.0));
+    let a: [[f64; 3]; 3] = std::array::from_fn(|i| [ru[i] - r0[i], rv[i] - r0[i], r0[i]]);
+    // X = x0 + h wx / (-wz)  ->  (X W, Y W, W) = (-x0 wz + h wx, -y0 wz + h wy, -wz)
+    let mut m = [[0.0; 3]; 3];
+    for j in 0..3 {
+        m[0][j] = -c.x0 * a[2][j] + c.height_m * a[0][j];
+        m[1][j] = -c.y0 * a[2][j] + c.height_m * a[1][j];
+        m[2][j] = -a[2][j];
+    }
+    // frame pixels -> calibration pixels: (u / sx, v / sy)
+    mul3(&m, &[[1.0 / sx, 0.0, 0.0], [0.0, 1.0 / sy, 0.0], [0.0, 0.0, 1.0]])
 }
 
 pub struct CameraPipeline {
@@ -161,7 +194,11 @@ pub struct CameraPipeline {
     regions: Regions,
     cams: HashMap<String, Cam>,
     sites: HashMap<String, CameraSite>,
+    guards: HashMap<String, CamGuard>,
+    guard_cfg: Option<GuardCfg>,
     config: String,
+    /// site signals from the rig control system (e.g. "pipe-handling"), sent to the rules as signal objects
+    pub signals: Vec<String>,
 }
 
 fn ms(t: Instant) -> f64 {
@@ -193,7 +230,16 @@ impl CameraPipeline {
             regions: Some(regions.clone()),
         };
         let tracker = BoxTracker::new(det, opts).map_err(|e| e.to_string())?;
-        Ok(CameraPipeline { tracker, regions, cams: HashMap::new(), sites: HashMap::new(), config: b.config_json()? })
+        Ok(CameraPipeline {
+            tracker,
+            regions,
+            cams: HashMap::new(),
+            sites: HashMap::new(),
+            guards: HashMap::new(),
+            guard_cfg: None,
+            config: b.config_json()?,
+            signals: Vec::new(),
+        })
     }
 
     /// Give a camera its own zones and floor scale (otherwise: the bundle's camera zones, or the
@@ -202,9 +248,41 @@ impl CameraPipeline {
         self.sites.insert(camera.to_string(), site);
     }
 
+    /// Watch every camera with the camera guard (see [`crate::guard`]).
+    pub fn enable_guard(&mut self, cfg: GuardCfg) {
+        self.guard_cfg = Some(cfg);
+    }
+
+    /// Re-capture a camera's guard reference from its next frames (after re-aiming it).
+    pub fn reset_reference(&mut self, camera: &str) -> bool {
+        match self.guards.get_mut(camera) {
+            Some(g) => {
+                g.reset_reference();
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn reset(&mut self, camera: &str) {
         self.tracker.drop_camera(&camera.to_string());
         self.cams.remove(camera);
+    }
+
+    fn paused(&self, sh: &Shared, camera: &str, t: f64, guard: GuardOut, tm: BTreeMap<&'static str, f64>) -> CameraResult {
+        let frame = vg360_core::iogp_runtime::reference::Frame { t, objects: vec![], facts: vec![], camera: Some(camera.into()) };
+        CameraResult {
+            tracks: vec![],
+            ppe: BTreeMap::new(),
+            tiles: BTreeMap::new(),
+            decision: route(&frame, &[], &sh.merged.rules, sh.merged.route_cap),
+            events: vec![],
+            crops: 0,
+            full_pass: false,
+            tiles_classified: 0,
+            timing: tm,
+            guard: Some(guard),
+        }
     }
 
     /// One camera-frame. `rgb` sides must be multiples of the motion tile and the fire tile (32).
@@ -237,6 +315,28 @@ impl CameraPipeline {
         }
         let mut tm = BTreeMap::new();
         let t0 = Instant::now();
+        // ---- camera guard: is this still the view the zones / calibration belong to? ----
+        let guard = match &self.guard_cfg {
+            Some(cfg) => {
+                let g = self.guards.entry(camera.to_string()).or_insert_with(|| CamGuard::new(camera, cfg.clone()));
+                Some(g.step(rgb, t))
+            }
+            None => None,
+        };
+        tm.insert("guard_ms", ms(t0));
+        if let Some(g) = guard.as_ref().filter(|g| g.mode == Mode::Paused) {
+            // no analytics on a view that is not the calibrated one; the runtime keeps its state
+            tm.insert("total_ms", ms(t0));
+            let g = g.clone();
+            if let Some(st) = self.cams.get_mut(camera) {
+                st.prev = None;
+            }
+            return Ok(self.paused(sh, camera, t, g, tm));
+        }
+        let (ref_to_cur, cur_to_ref) = match self.guards.get(camera).filter(|g| g.mode() == Mode::Compensated) {
+            Some(g) => (Some(g.ref_to_cur), g.cur_to_ref),
+            None => (None, I3),
+        };
         let gray = luma(rgb);
         let st = self.cams.get_mut(camera).unwrap();
         let (nr, nc) = (h / c.motion_tile, w / c.motion_tile);
@@ -358,20 +458,55 @@ impl CameraPipeline {
         // ---- fusion -> routing -> runtime ----
         let t3 = Instant::now();
         let site = self.sites.get(camera);
-        let zones = match site {
-            Some(s) if !s.zones.is_empty() => s.zones.clone(),
-            _ => b.camera_zones(w, h)?,
-        };
         let mut geometry = b.geometry.clone();
         if let Some(p) = site.and_then(|s| s.px_per_metre) {
             geometry.px_per_metre = p;
         }
+        let zones = match site.and_then(|s| s.camera.as_ref()) {
+            Some((cam, (cw, ch))) => {
+                // calibrated: deck zones (mm); a compensated move composes the ground map with H^-1
+                let g = mul3(&deck_homography(cam, w as f64 / *cw as f64, h as f64 / *ch as f64), &cur_to_ref);
+                geometry.deck = DeckMap::from_pixel_homography(&g);
+                site.map(|s| s.zones.clone()).unwrap_or_default()
+            }
+            None => {
+                let z = match site {
+                    Some(s) if !s.zones.is_empty() => s.zones.clone(),
+                    _ => b.camera_zones(w, h)?,
+                };
+                match ref_to_cur {
+                    // image zones follow the view through H
+                    Some(hm) => z
+                        .iter()
+                        .map(|z| {
+                            let poly: Vec<(i64, i64)> = z
+                                .poly
+                                .iter()
+                                .map(|&(x, y)| {
+                                    let (u, v) = apply(&hm, x as f64, y as f64);
+                                    (u.round() as i64, v.round() as i64)
+                                })
+                                .collect();
+                            Zone::new(&z.id, &z.noun, &poly)
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()?,
+                    None => z,
+                }
+            }
+        };
         let ppe: Vec<(String, Ppe)> = persons.iter().map(|o| (o.id.clone(), st.ppe[&o.id].1.clone())).collect();
         let plain: Vec<Obj> = objs.iter().map(|o| o.0.clone()).collect();
         let fz = build_merged_frame(&plain, &ppe, &tiles, &zones, &geometry, &sh.merged, camera, t, &HashSet::new());
         let decision = route(&fz.frame, &fz.unc, &sh.merged.rules, sh.merged.route_cap);
         let mut rf = decision.runtime_frame.clone();
         rf.t = t;
+        for sg in &self.signals {
+            rf.objects.push(vg360_core::iogp_runtime::reference::Object {
+                id: sg.clone(),
+                signal: Some(sg.clone()),
+                ..Default::default()
+            });
+        }
         let events = st.rt.step(&rf);
         tm.insert("symbolic_runtime_ms", ms(t3));
         tm.insert("total_ms", ms(t0));
@@ -395,7 +530,21 @@ impl CameraPipeline {
         st.prev = Some(gray);
         st.k += 1;
         Ok(CameraResult {
-            tracks: objs.iter().map(|(o, s)| Track { id: o.id.clone(), cls: CLASS_NAMES[o.cls], b: o.b, score: *s }).collect(),
+            tracks: objs
+                .iter()
+                .map(|(o, s)| Track {
+                    id: o.id.clone(),
+                    cls: CLASS_NAMES[o.cls],
+                    b: o.b,
+                    score: *s,
+                    inside: fz.frame.facts.iter().filter(|f| f.0 == "in" && f.1 == o.id).map(|f| f.2.clone()).collect(),
+                    deck_m: geometry
+                        .deck
+                        .as_ref()
+                        .and_then(|m| m.foot(&o.b))
+                        .map(|(x, y)| [x as f64 / 1000.0, y as f64 / 1000.0]),
+                })
+                .collect(),
             ppe: ppe_out,
             tiles: tiles
                 .into_iter()
@@ -408,6 +557,7 @@ impl CameraPipeline {
             full_pass: full,
             tiles_classified: idx.len(),
             timing: tm,
+            guard,
         })
     }
 }

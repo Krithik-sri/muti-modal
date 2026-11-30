@@ -1,5 +1,6 @@
 //! Certified symbol grounding (notebook `iogp_frame` + `frame_certificates`): detector boxes -> the
 //! iogp-runtime frame (`in` / `wear` / `near` facts) plus one jitter certificate per candidate fact.
+use crate::deck::{cert_deck_in, cert_deck_near, inside_deck, near_deck, DeckMap};
 use crate::geometry::{cert_in, cert_near, cert_wear, head_of, inside_zone, near_px, IBox, Zone};
 use crate::{DETECTOR_NAMES, HARDHAT, PERSON};
 use iogp_runtime::reference::{Frame, Object};
@@ -11,6 +12,40 @@ pub struct Geometry {
     pub near_m: f64,
     pub jitter_px: i64,
     pub calib_eps_m: f64,
+    /// Calibrated camera: zones are deck polygons (mm) and `near` is measured on the deck, through this
+    /// integer ground map (see [`crate::deck`]). None: image zones and `px_per_metre`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deck: Option<DeckMap>,
+}
+
+impl Geometry {
+    fn inside(&self, b: &IBox, z: &Zone) -> bool {
+        match &self.deck {
+            Some(m) => m.foot(b).is_some_and(|p| inside_deck(p, z)),
+            None => inside_zone(b, z),
+        }
+    }
+    fn near(&self, a: &IBox, b: &IBox) -> bool {
+        match &self.deck {
+            Some(m) => near_deck(a, b, self.near_m, m).unwrap_or(false),
+            None => near_px(a, b, self.near_m, self.px_per_metre),
+        }
+    }
+    fn cert_in(&self, b: &IBox, z: &Zone) -> (bool, i64) {
+        match &self.deck {
+            Some(m) => cert_deck_in(b, z, m),
+            None => {
+                let (h, d2) = cert_in(b, z);
+                (h, d2.div_euclid(2))
+            }
+        }
+    }
+    fn cert_near(&self, a: &IBox, b: &IBox) -> (bool, i64) {
+        match &self.deck {
+            Some(m) => cert_deck_near(a, b, self.near_m, self.calib_eps_m, m),
+            None => cert_near(a, b, self.near_m, self.px_per_metre, self.calib_eps_m),
+        }
+    }
 }
 
 /// One grounded object: id, model class index, integer box.
@@ -47,7 +82,7 @@ pub fn iogp_frame(objs: &[Obj], zones: &[Zone], g: &Geometry, t: f64, camera: &s
     let mut facts = Vec::new();
     for a in objs {
         for z in zones {
-            if inside_zone(&a.b, z) {
+            if g.inside(&a.b, z) {
                 facts.push(fact("in", &a.id, &z.id));
             }
         }
@@ -58,7 +93,7 @@ pub fn iogp_frame(objs: &[Obj], zones: &[Zone], g: &Geometry, t: f64, camera: &s
             if a.cls == PERSON && b.cls == HARDHAT && head_of(&b.b, &a.b) {
                 facts.push(fact("wear", &a.id, &b.id));
             }
-            if a.cls == PERSON && near_px(&a.b, &b.b, g.near_m, g.px_per_metre) {
+            if a.cls == PERSON && g.near(&a.b, &b.b) {
                 facts.push(fact("near", &a.id, &b.id));
             }
         }
@@ -71,8 +106,8 @@ pub fn frame_certificates(objs: &[Obj], zones: &[Zone], g: &Geometry) -> Vec<Cer
     let mut out = Vec::new();
     for a in objs {
         for z in zones {
-            let (h, d2) = cert_in(&a.b, z);
-            out.push(Cert { rel: "in", s: a.id.clone(), o: z.id.clone(), holds: h, delta: d2.div_euclid(2) });
+            let (h, delta) = g.cert_in(&a.b, z);
+            out.push(Cert { rel: "in", s: a.id.clone(), o: z.id.clone(), holds: h, delta });
         }
         for b in objs {
             if a.id == b.id {
@@ -83,7 +118,7 @@ pub fn frame_certificates(objs: &[Obj], zones: &[Zone], g: &Geometry) -> Vec<Cer
                 out.push(Cert { rel: "wear", s: a.id.clone(), o: b.id.clone(), holds: h, delta: d });
             }
             if a.cls == PERSON {
-                let (h, d) = cert_near(&a.b, &b.b, g.near_m, g.px_per_metre, g.calib_eps_m);
+                let (h, d) = g.cert_near(&a.b, &b.b);
                 out.push(Cert { rel: "near", s: a.id.clone(), o: b.id.clone(), holds: h, delta: d });
             }
         }

@@ -124,6 +124,84 @@ libgstreamer-plugins-base1.0-dev`) and, at run time, its decoders (`gstreamer1.0
 `gstreamer1.0-libav`); `--no-default-features` builds the server without them (`serve` / `frame` only).
 Cameras are processed one after another on one thread; for many cameras, batch them per round.
 
+## Operator console
+
+`vg360-server` serves the operator console from test_clifford (its design, `static/app.css`, and its
+live script, `static/live.js`, extended for fire/smoke tiles, forklifts and fused PPE):
+
+| page | what it is for |
+|---|---|
+| `/` Overview | camera cards (latest frame, guard state, tracks, alerts per rule), guard alarm banner with re-aim guidance, alert feed |
+| `/live` Live | every camera's latest frame with tracks, zones, PPE, fire/smoke tiles and deck positions; live alerts with snapshots; site signals |
+| `/rules` Rules & evidence | the IOGP rules and their routing policy; incidents with proof lines and snapshot SHA-256; vesdb status |
+| `/twin` Site twin | the Rig Twin editor (cameras and zones on the deck plan), *Apply to site* |
+| `/settings` Settings | cameras and their grounding (image or deck), guard limits, endpoints |
+
+Live updates are server-sent events on `/api/live/events` (`hello`, `frame` ≤ 4 Hz per camera, `alert`,
+`signals`); `/api/live/<camera>/frame.jpg` is the latest frame. `POST /api/signals
+{"suspended_load": true, "active": ["pipe-handling"]}` sends site signals from the rig control system to the
+rules as signal objects.
+
+## Camera guard
+
+With `[guard]` (on by default in `run`), each camera is watched by test_clifford's camera guard (pure-Rust
+features + robust homography, no OpenCV). The first frames become the reference, saved to
+`<state>/reference/<camera>.png`; `POST /api/cameras/<camera>/reference` (or the button on `/live`)
+re-captures it after a camera is re-aimed.
+
+* **Aligned** — analytics as drawn.
+* **Compensated** — a small knock (default ≤ 8 % shift, 5°, 6 % zoom, ≥ 60 matched points): image zones are
+  carried through the measured homography and the deck map through its inverse, so rules keep working while
+  the alarm (CAMERA MOVED, with "move view RIGHT 3.1 %"-style guidance) asks for the camera to be put back.
+* **Paused** — a larger move, or a blocked / lost view (after their hold times): no detections and no rules on
+  that camera until it is aligned again.
+
+```toml
+[guard]
+every = 5          # measure once a second at 5 fps
+ref_frames = 5
+max_shift = 0.08   # compensation limits
+```
+
+## Evidence
+
+Every raised alert keeps a JPEG snapshot of its frame under `<state>/evidence/<incident>.jpg` with its SHA-256
+in the alert (`/api/evidence/<incident>/snapshot.jpg`). With vesdb ([test1_vesdb](https://github.com/dhaneshkk/test1_vesdb),
+through test_clifford's `vg360-evidence`) the incident is also written as `hazard-detected` + `alert-raised` in one
+never-repeated write, with the deployment's provenance (rule set and model SHA-256), calibration changes and
+camera-guard changes. Writes go through their own thread; with a spool file they survive vesdb being down.
+
+```toml
+[evidence]
+url = "http://vesdb.local:3000"
+rig = "desert-rig-7"
+spool = "state/vesdb.spool"
+# tokens: VG360_VESDB_WRITE_TOKEN, VG360_VESDB_AUDIT_TOKEN (environment, never this file)
+
+[alerts]
+shadow = ["SMOKE_DECK"]   # recorded but not sounded (armed = false)
+```
+
+Without `[evidence]` the server still reads `VG360_VESDB_URL` / `VG360_VESDB_WRITE_TOKEN` / `VG360_RIG` /
+`VG360_VESDB_SPOOL`; without either, snapshots stay local.
+
+## Deck geometry and the Rig Twin
+
+A camera with `twin_camera = "C5"` takes its pose (position, mount height, heading, tilt, field of view,
+resolution) and the zones it watches from the applied Rig Twin (`twin = "rig_twin.json"` in site.toml, or
+*Apply to site* on `/twin`, saved to `<state>/twin.json`). Its `in` and `near` facts are then measured on the
+deck in millimetres instead of image pixels, so "within 4 m of a forklift" means 4 m anywhere in the frame.
+
+The ground map is an **integer** homography (`vg360_core::deck`): the foot pixel at 2× scale goes to deck
+millimetres by floor division with ~50-bit coefficients built from the camera model (it agrees with
+`vg360_geom::camera::Camera::ground` to within 2 mm on the rig twin). Certificates stay exact: the decision
+for a box jittered by t px is fixed if it holds at the four corners of the jitter box, because a
+linear-fractional map takes its extremes at the corners and floor division keeps that order.
+`proofs/DeckCerts.lean` proves this (kernel + core `grind`/`omega`, no Mathlib), together with the half-plane
+and distance bounds used for `in` and `near`. Twin zone rules map to zone nouns (`red` → restricted-area,
+`height` → height-zone, `lift` → drop-zone; `[twin_zone_nouns]` to change). A compensated camera composes the
+deck map with the guard's inverse homography, so its feet still land on the right deck spots.
+
 ## Parity tests
 
 * `cargo test -p vg360-core` replays `tests/golden/*.json`: geometry and certificates, decode + NMS + soft
@@ -139,9 +217,11 @@ Cameras are processed one after another on one thread; for many cameras, batch t
 Cargo.toml                    workspace (vg360-core, vg360-engine, vg360-server)
 crates/vg360-core/src         adapter bundle decode filter fusion geometry imageops motion routing states
 crates/vg360-engine/src       ov (OpenVINO model) models frame (FramePipeline) camera (CameraPipeline)
-crates/vg360-server/src       main.rs (axum server + CLI)
+crates/vg360-server/src       main.rs (axum server + CLI), site.rs (cameras), live.rs, console.rs, evidence.rs, twin.rs
+crates/vg360-server/static    console assets from test_clifford (app.css, live.js, twin/index.html)
 notebooks/                    vg360_train_export.py (cell source) and .ipynb
-proofs/                       NSYolox.lean (NS detector), MergedRouting.lean (routing soundness);
+proofs/                       NSYolox.lean (NS detector), MergedRouting.lean (routing soundness), DeckCerts.lean
+                              (deck certificates);
                               the per-run certificate files are exported into bundle/proofs/
 tests/golden/                 core parity vectors
 tools/                        golden.py, mknb.py, export_section.py (section 12i of the notebook)

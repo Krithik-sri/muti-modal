@@ -27,3 +27,7 @@ base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 tamserve-boxes = { workspace = true, optional = true }
 toml = { version = "0.9", optional = true }
+vg360-geom.workspace = true
+vg360-evidence.workspace = true
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures-util = { version = "0.3", default-features = false }

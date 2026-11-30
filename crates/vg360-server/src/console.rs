@@ -1,0 +1,311 @@
+//! The operator console: server-rendered pages in test_clifford's console design (`static/app.css`), live
+//! updates through `static/live.js` (server-sent events), the Rig Twin editor (`static/twin/index.html`).
+//!
+//! | page | what it is for |
+//! |---|---|
+//! | `/` Overview | camera cards (latest frame, guard state, tracks, alerts), guard alarms, alert feed |
+//! | `/live` Live | every camera's latest frame with tracks, zones, PPE, fire/smoke tiles; live alerts; site signals |
+//! | `/rules` Rules & evidence | the IOGP rules and their routing policy, incidents with snapshots and proofs, vesdb |
+//! | `/twin` Site twin | Rig Twin editor: cameras and zones on the deck plan, *Apply to site* |
+//! | `/settings` Settings | cameras, grounding (image / deck), guard limits, endpoints |
+use crate::App;
+use serde_json::Value;
+use std::fmt::Write;
+
+pub fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn guard_tone(status: &str) -> &'static str {
+    match status {
+        "Ok" => "ok",
+        "Realigning" => "warn",
+        _ => "bad",
+    }
+}
+
+fn shell(app: &App, active: &str, body: &str) -> String {
+    let live = app.live.is_running();
+    let alarms = app
+        .live
+        .cams
+        .read()
+        .unwrap()
+        .values()
+        .filter(|c| c.summary.as_ref().is_some_and(|s| s["status"].as_str().is_some_and(|x| x != "Ok")))
+        .count();
+    let nav = [
+        ("/", "Overview"),
+        ("/live", if live { "Live ●" } else { "Live" }),
+        ("/rules", "Rules & evidence"),
+        ("/twin", "Site twin"),
+        ("/settings", "Settings"),
+    ];
+    let mut n = String::new();
+    for (href, label) in nav {
+        let on = if href == active { " on" } else { "" };
+        let _ = write!(n, r#"<a href="{href}" class="nav{on}">{label}</a>"#);
+    }
+    let site = esc(&app.site.lock().unwrap().name);
+    let alarm = if alarms > 0 { format!(r#"<span class="pill bad">{alarms} guard alarm</span>"#) } else { String::new() };
+    format!(
+        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VisionGuard360 · {site}</title><link rel="stylesheet" href="/app.css"></head><body>
+<header class="top"><div class="brand"><span class="mark">VG</span>VisionGuard360<small>neuro-symbolic CPU analytics</small></div>
+<nav>{n}</nav><div class="site"><span class="dot live"></span>{site} {alarm}</div></header>
+<main>{body}</main>
+<footer>Rust · OpenVINO CPU · gray detector + colour PPE / fire-smoke cascade · certified grounding · three-valued routing · iogp-runtime</footer>
+</body></html>"#
+    )
+}
+
+fn alert_li(a: &Value) -> String {
+    let incident = a["incident"].as_str().unwrap_or("");
+    let snap = if !incident.is_empty() {
+        format!(
+            r#" <a href="/api/evidence/{0}/snapshot.jpg" target="_blank">snapshot</a> <code>{1}</code>"#,
+            esc(incident),
+            esc(&a["snapshot_sha256"].as_str().unwrap_or("").chars().take(10).collect::<String>())
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"<li class="{cls}"><span class="t">{t:.1}s</span><span class="chip r">{rule}</span><span class="who">{cam} {track} — {kind} {alert}</span><span class="pill {tone}">{lbl}</span>{snap}</li>"#,
+        cls = if a["armed"] == true { "armed" } else { "shadow" },
+        t = a["t"].as_f64().unwrap_or(0.0),
+        rule = esc(a["rule"].as_str().unwrap_or("")),
+        cam = esc(a["camera"].as_str().unwrap_or("")),
+        track = esc(a["track"].as_str().unwrap_or("")),
+        kind = esc(a["kind"].as_str().unwrap_or("")),
+        alert = esc(a["alert"].as_str().unwrap_or("")),
+        tone = if a["armed"] == true { "bad" } else { "warn" },
+        lbl = if a["armed"] == true { "armed" } else { "shadow" },
+    )
+}
+
+pub fn overview(app: &App) -> String {
+    let snap = app.live.snapshot();
+    let cams = snap["cameras"].as_array().cloned().unwrap_or_default();
+    let alerts = snap["alerts"].as_array().cloned().unwrap_or_default();
+    let alarms: Vec<&Value> = cams.iter().filter(|c| c["latest"]["status"].as_str().is_some_and(|s| s != "Ok")).collect();
+    let paused = cams.iter().filter(|c| c["latest"]["mode"] == "Paused").count();
+    let mut b = String::new();
+    if !cams.is_empty() {
+        let _ = write!(
+            b,
+            r#"<a class="banner live" href="/live"><strong>● {} live stream(s)</strong> — {} alert(s) since start. <span class="go">Open live console →</span></a>"#,
+            cams.len(),
+            alerts.len()
+        );
+    }
+    let ev = app.evidence.vesdb.clone().unwrap_or_else(|| "local snapshots only (vesdb not configured)".into());
+    let _ = write!(
+        b,
+        r#"<section class="kpis">
+<div class="kpi"><b>{}</b><span>cameras</span><em>{} with a deck calibration</em></div>
+<div class="kpi{}"><b>{}</b><span>camera-guard alarms</span><em>{} paused</em></div>
+<div class="kpi"><b>{}</b><span>alerts since start</span><em>snapshots + SHA-256</em></div>
+<div class="kpi"><b>{}</b><span>IOGP rules</span><em>evidence: {}</em></div></section>"#,
+        cams.len(),
+        app.site.lock().unwrap().cameras.iter().filter(|c| c.calibrated).count(),
+        if alarms.is_empty() { "" } else { " bad" },
+        alarms.len(),
+        paused,
+        alerts.len(),
+        app.engine.lock().unwrap().rule_ids().len(),
+        esc(&ev)
+    );
+    if let Some(c) = alarms.first() {
+        let l = &c["latest"];
+        let _ = write!(
+            b,
+            r#"<a class="banner bad" href="/live"><strong>{} · {}</strong> — {} {}</a>"#,
+            esc(c["id"].as_str().unwrap_or("")),
+            esc(l["guard_label"].as_str().unwrap_or("")),
+            if l["mode"] == "Compensated" {
+                "analytics continue through shift compensation; please re-aim the camera."
+            } else {
+                "analytics paused on this camera (the view is not the calibrated one)."
+            },
+            esc(&l["guidance"]
+                .as_array()
+                .map(|g| g.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" · "))
+                .unwrap_or_default())
+        );
+    }
+    b.push_str(r#"<div class="cols"><section class="grid">"#);
+    for c in &cams {
+        let id = c["id"].as_str().unwrap_or("");
+        let l = &c["latest"];
+        let st = l["status"].as_str().unwrap_or("Ok");
+        let mut per_rule: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        for a in l["alerts"].as_array().into_iter().flatten() {
+            *per_rule.entry(a["rule"].as_str().unwrap_or("").to_string()).or_default() += 1;
+        }
+        let rules: Vec<String> = per_rule.iter().map(|(r, n)| format!(r#"<span class="chip">{} × {n}</span>"#, esc(r))).collect();
+        let _ = write!(
+            b,
+            r#"<a class="card cam{alarm}" href="/live"><div class="thumb"><img src="/api/live/{eid}/frame.jpg" alt="{eid}" loading="lazy">
+<span class="pill {tone}">{label}</span><span class="lens">{mode}</span></div>
+<div class="meta"><div><strong>{eid}</strong> {src}</div><div class="sub">{fps:.1} fps · {ms:.0} ms/frame · {n} tracked</div>
+<div class="chips">{rules}</div></div></a>"#,
+            alarm = if st != "Ok" { " alarm" } else { "" },
+            eid = esc(id),
+            tone = guard_tone(st),
+            label = esc(l["guard_label"].as_str().unwrap_or("NO GUARD")),
+            mode = esc(l["mode"].as_str().unwrap_or("")),
+            src = esc(c["source"].as_str().unwrap_or("")),
+            fps = c["fps"].as_f64().unwrap_or(0.0),
+            ms = l["ms"].as_f64().unwrap_or(0.0),
+            n = l["tracks_n"].as_u64().unwrap_or(0),
+            rules = rules.join(""),
+        );
+    }
+    if cams.is_empty() {
+        b.push_str(r#"<section class="card"><p class="note">No cameras yet: run <code>vg360-server run --config site.toml</code>, or push frames to <code>/v1/chat/completions</code>.</p></section>"#);
+    }
+    b.push_str(r#"</section><aside class="card feed"><h3>Alert feed <small>latest 12 · snapshot SHA-256</small></h3><ol>"#);
+    for a in alerts.iter().rev().take(12) {
+        b.push_str(&alert_li(a));
+    }
+    b.push_str(r#"</ol><a class="more" href="/rules">All evidence →</a></aside></div>"#);
+    shell(app, "/", &b)
+}
+
+pub fn live(app: &App) -> String {
+    let snap = app.live.snapshot();
+    let sig = app.live.signals.read().unwrap().clone();
+    let mut b = String::from(r#"<h1>Live analytics <span class="pill" id="live-state">connecting…</span></h1>"#);
+    let cams = snap["cameras"].as_array().cloned().unwrap_or_default();
+    if cams.is_empty() {
+        b.push_str(r#"<section class="card"><p class="note">No camera streams are running. Start <code>vg360-server run --config site.toml</code> with cameras, or push frames to <code>/v1/chat/completions</code>.</p></section>"#);
+    }
+    b.push_str(r#"<div class="cols wide"><section class="livegrid">"#);
+    for c in &cams {
+        let id = esc(c["id"].as_str().unwrap_or(""));
+        let (w, h) = (c["w"].as_u64().unwrap_or(768), c["h"].as_u64().unwrap_or(448));
+        let _ = write!(
+            b,
+            r#"<figure class="card frame live" data-cam="{id}"><div class="stage">
+<img class="lv" alt="{id}" src="/api/live/{id}/frame.jpg" style="aspect-ratio: {w} / {h}">
+<svg class="ov" viewBox="0 0 {w} {h}" preserveAspectRatio="none"></svg><span class="pill livebadge">LIVE</span></div>
+<figcaption class="caption"><strong>{id}</strong> {src} · <span class="stat">starting…</span>
+<form method="post" action="/api/cameras/{id}/reference" style="display:inline"><button title="after re-aiming the camera">re-capture guard reference</button></form></figcaption></figure>"#,
+            src = esc(c["source"].as_str().unwrap_or("")),
+        );
+    }
+    let chk = |b: bool| if b { " checked" } else { "" };
+    let _ = write!(
+        b,
+        r#"</section><aside class="stack"><section class="card"><h3>Site signals <small>from the rig control system — sent to the rules as signal objects</small></h3>
+<form id="signals" class="sig"><label><input type="checkbox" name="suspended_load"{}> suspended load (crane)</label>
+<label><input type="checkbox" name="pipe-handling"{}> pipe handling</label></form></section>
+<section class="card feed"><h3>Live alerts <small>raised by iogp-runtime · snapshot SHA-256</small></h3><ol id="live-alerts"></ol></section>
+</aside></div><script src="/live.js"></script>"#,
+        chk(sig.suspended_load),
+        chk(sig.active.iter().any(|a| a == "pipe-handling"))
+    );
+    shell(app, "/live", &b)
+}
+
+pub fn rules(app: &App) -> String {
+    let rules = app.engine.lock().unwrap().rules_table();
+    let mut b = String::from(
+        r#"<h1>Rules &amp; evidence</h1><section class="card"><h3>IOGP rules <small>from iogp-editor's config.json · routing policy while a decision is uncertain</small></h3><table><tr><th>rule</th><th>LSR</th><th>alert</th><th>policy</th><th>text</th></tr>"#,
+    );
+    for r in rules {
+        let _ = write!(
+            b,
+            "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td><span class=\"pill {}\">{}</span></td><td>{}</td></tr>",
+            esc(&r.0),
+            esc(&r.1),
+            esc(&r.2),
+            if r.3 == "raise" {
+                "bad"
+            } else if r.3 == "hold" {
+                "warn"
+            } else {
+                "ok"
+            },
+            esc(&r.3),
+            esc(&r.4)
+        );
+    }
+    b.push_str("</table></section>");
+    let ev = &app.evidence;
+    let _ = write!(
+        b,
+        r#"<section class="card"><h3>Evidence <small>{}</small></h3><p class="note">Every raised alert keeps a JPEG snapshot of its frame under <code>{}</code>; its SHA-256 is in the alert{}.</p><table><tr><th>incident</th><th>rule</th><th>camera / subject</th><th>proof</th><th>snapshot</th></tr>"#,
+        esc(ev.vesdb.as_deref().unwrap_or("vesdb not configured")),
+        esc(&ev.dir.display().to_string()),
+        if ev.vesdb.is_some() { " and in the vesdb incident (hazard-detected + alert-raised)" } else { "" }
+    );
+    for e in ev.log.lock().unwrap().iter().rev().take(100) {
+        let proof: Vec<String> =
+            e["alert"]["proof"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).map(esc).collect();
+        let id = e["incident"].as_str().unwrap_or("");
+        let _ = write!(
+            b,
+            r#"<tr><td><code>{}</code></td><td>{}</td><td>{} / {}</td><td><p class="proof">{}</p></td><td><a href="/api/evidence/{}/snapshot.jpg" target="_blank">jpg</a> <code>{}</code></td></tr>"#,
+            esc(id),
+            esc(e["alert"]["rule"].as_str().unwrap_or("")),
+            esc(e["hazard"]["camera"].as_str().unwrap_or("")),
+            esc(e["hazard"]["subject"].as_str().unwrap_or("")),
+            proof.join("<br>"),
+            esc(id),
+            esc(&e["hazard"]["frame_sha256"].as_str().unwrap_or("").chars().take(12).collect::<String>())
+        );
+    }
+    b.push_str("</table></section>");
+    shell(app, "/rules", &b)
+}
+
+pub fn twin(app: &App) -> String {
+    let s = app.site.lock().unwrap();
+    let applied = s.twin_applied_at.clone().unwrap_or_else(|| "no twin applied yet".into());
+    let b = format!(
+        r#"<h1>Site twin <small>{}</small></h1><p class="note">Cameras with <code>twin_camera</code> in site.toml take their deck model and the zones they watch from the applied twin: <code>in</code> and <code>near</code> are then measured on the deck (mm), with exact jitter certificates. Twin zone rules map to zone nouns: {}.</p>
+<section class="card embed tall"><iframe src="/twin/index.html" title="VG360 Rig Twin" loading="lazy"></iframe></section>"#,
+        esc(&applied),
+        esc(&s.nouns.iter().map(|(a, b)| format!("{a} → {b}")).collect::<Vec<_>>().join(", "))
+    );
+    drop(s);
+    shell(app, "/twin", &b)
+}
+
+pub fn settings(app: &App) -> String {
+    let s = app.site.lock().unwrap();
+    let mut b = String::from(
+        r#"<h1>Settings</h1><section class="card"><h3>Cameras <small>stream addresses without credentials</small></h3><table><tr><th>camera</th><th>source</th><th>grounding</th><th>zones</th><th>guard</th></tr>"#,
+    );
+    for c in &s.cameras {
+        let _ = write!(
+            b,
+            "<tr><td><strong>{}</strong></td><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            esc(&c.name),
+            esc(&c.source),
+            if c.calibrated {
+                format!("deck (twin camera <code>{}</code>)", esc(c.twin_camera.as_deref().unwrap_or("")))
+            } else {
+                format!("image, {} px/m", c.px_per_metre.map(|p| format!("{p}")).unwrap_or_else(|| "bundle".into()))
+            },
+            c.zones,
+            if s.guard { "on" } else { "off" }
+        );
+    }
+    let _ = write!(
+        b,
+        r#"</table></section><section class="card"><h3>Camera guard</h3><p class="note">{}</p></section>
+<section class="card"><h3>Endpoints</h3><dl>
+<dt><code>POST /v1/chat/completions</code></dt><dd>OpenAI-compatible: a frame as image_url, result as JSON</dd>
+<dt><code>GET /v1/models</code> · <code>GET /v1/cameras</code></dt><dd>model id · cameras with health, alerts, timing</dd>
+<dt><code>GET /api/live</code> · <code>GET /api/live/events</code></dt><dd>live state · server-sent events (hello, frame, alert, signals)</dd>
+<dt><code>GET /api/live/&lt;camera&gt;/frame.jpg</code> · <code>GET /api/evidence/&lt;incident&gt;/snapshot.jpg</code></dt><dd>latest frame · alert snapshot</dd>
+<dt><code>POST /api/signals</code> · <code>POST /api/cameras/&lt;camera&gt;/reference</code></dt><dd>site signals · re-capture the guard reference</dd>
+<dt><code>GET|POST /api/twin</code></dt><dd>the applied Rig Twin</dd></dl></section>"#,
+        esc(&s.guard_text)
+    );
+    drop(s);
+    shell(app, "/settings", &b)
+}

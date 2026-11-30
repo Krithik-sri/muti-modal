@@ -31,7 +31,7 @@ fn tri(s: &str) -> Tri {
     }
 }
 fn geometry() -> Geometry {
-    Geometry { px_per_metre: 10.0, near_m: 4.0, jitter_px: 2, calib_eps_m: 0.25 }
+    Geometry { px_per_metre: 10.0, near_m: 4.0, jitter_px: 2, calib_eps_m: 0.25, deck: None }
 }
 fn merged() -> Merged {
     let cfg =

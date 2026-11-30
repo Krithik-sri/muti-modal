@@ -8,7 +8,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update && sudo apt-get install -y libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
       - run: cargo build --workspace --locked
-      - run: cargo test -p vg360-core --locked
+      - run: cargo test --workspace --locked   # the OpenVINO end-to-end test skips without VG360_BUNDLE
   golden-fresh:
     # regenerate the core vectors from the notebook's own functions, then the Rust port must still match
     runs-on: ubuntu-latest
@@ -20,3 +20,10 @@ jobs:
       - run: pip install numpy pillow torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
       - run: python tools/golden.py
       - run: cargo test -p vg360-core --locked
+  lean:
+    # proofs/*.lean with the Lean kernel (no Mathlib)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.31.0
+      - run: for f in proofs/*.lean; do echo "$f"; ~/.elan/bin/lean "$f"; done

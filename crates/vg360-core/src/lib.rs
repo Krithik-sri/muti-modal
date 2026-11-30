@@ -6,6 +6,8 @@
 //! * [`decode`] — MiniYOLOX head decode + per-class greedy NMS (`detections`).
 //! * [`geometry`] — integer symbol grounding at 2x scale and jitter certificates (the Lean-checked
 //!   predicates `inZone`, `headOf`, `near`, `certInB`, `certNearB`; `proofs/`).
+//! * [`deck`] — integer ground homography (foot pixel -> deck mm) and its exact jitter certificates
+//!   (`proofs/DeckCerts.lean`), for calibrated cameras.
 //! * [`adapter`] — boxes -> iogp-runtime frame + certificates (`iogp_frame`).
 //! * [`filter`] — the soft symbolic filter (orphan hard hats down-weighted, weak persons rescued).
 //! * [`states`] — calibrated three-valued PPE / fire-smoke states.
@@ -16,6 +18,7 @@
 //! * [`bundle`] — the exported model bundle.
 pub mod adapter;
 pub mod bundle;
+pub mod deck;
 pub mod decode;
 pub mod filter;
 pub mod fusion;
