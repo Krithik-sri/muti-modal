@@ -9,6 +9,14 @@ rust-version.workspace = true
 name = "vg360-server"
 path = "src/main.rs"
 
+[features]
+# read the cameras in this process (tamserve-boxes' GStreamer sources): `vg360-server run --config site.toml`.
+# Needs GStreamer's development files to build (libgstreamer1.0-dev, libgstreamer-plugins-base1.0-dev).
+cameras = ["dep:tamserve-boxes", "dep:toml", "tamserve-boxes/cameras"]
+# ONVIF cameras (`onvif = "host"` in place of `url`)
+onvif = ["cameras", "tamserve-boxes/onvif"]
+default = ["cameras", "onvif"]
+
 [dependencies]
 vg360-engine = { path = "../vg360-engine" }
 serde.workspace = true
@@ -17,3 +25,5 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+tamserve-boxes = { workspace = true, optional = true }
+toml = { version = "0.9", optional = true }

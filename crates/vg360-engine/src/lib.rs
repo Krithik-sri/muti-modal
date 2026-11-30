@@ -12,7 +12,7 @@ pub mod frame;
 pub mod models;
 pub mod ov;
 
-pub use camera::{CameraPipeline, CameraResult};
+pub use camera::{CameraPipeline, CameraResult, CameraSite};
 pub use frame::{FramePipeline, FrameResult, Shared};
 pub use vg360_core;
 pub use vg360_core::bundle::Bundle;

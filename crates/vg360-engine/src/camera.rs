@@ -16,6 +16,7 @@ use vg360_core::bundle::Bundle;
 use vg360_core::decode::Head;
 use vg360_core::fusion::build_merged_frame;
 use vg360_core::fusion::Ppe;
+use vg360_core::geometry::Zone;
 use vg360_core::imageops::{canvas_tiles, luma, Rgb};
 use vg360_core::iogp_runtime::fast::Engine as Runtime;
 use vg360_core::iogp_runtime::reference::AlertEvent;
@@ -148,10 +149,18 @@ pub struct CameraResult {
     pub timing: BTreeMap<&'static str, f64>,
 }
 
+/// A camera's own site: its zone polygons (frame pixels) and its floor scale.
+#[derive(Clone, Debug)]
+pub struct CameraSite {
+    pub zones: Vec<Zone>,
+    pub px_per_metre: Option<f64>,
+}
+
 pub struct CameraPipeline {
     tracker: BoxTracker<RegionDetector, String>,
     regions: Regions,
     cams: HashMap<String, Cam>,
+    sites: HashMap<String, CameraSite>,
     config: String,
 }
 
@@ -184,7 +193,13 @@ impl CameraPipeline {
             regions: Some(regions.clone()),
         };
         let tracker = BoxTracker::new(det, opts).map_err(|e| e.to_string())?;
-        Ok(CameraPipeline { tracker, regions, cams: HashMap::new(), config: b.config_json()? })
+        Ok(CameraPipeline { tracker, regions, cams: HashMap::new(), sites: HashMap::new(), config: b.config_json()? })
+    }
+
+    /// Give a camera its own zones and floor scale (otherwise: the bundle's camera zones, or the
+    /// notebook's canvas zone, and the bundle's `px_per_metre`). Empty `zones` keeps the default zones.
+    pub fn set_site(&mut self, camera: &str, site: CameraSite) {
+        self.sites.insert(camera.to_string(), site);
     }
 
     pub fn reset(&mut self, camera: &str) {
@@ -342,10 +357,18 @@ impl CameraPipeline {
         tm.insert("tiles_ms", ms(t2));
         // ---- fusion -> routing -> runtime ----
         let t3 = Instant::now();
-        let zones = b.camera_zones(w, h)?;
+        let site = self.sites.get(camera);
+        let zones = match site {
+            Some(s) if !s.zones.is_empty() => s.zones.clone(),
+            _ => b.camera_zones(w, h)?,
+        };
+        let mut geometry = b.geometry.clone();
+        if let Some(p) = site.and_then(|s| s.px_per_metre) {
+            geometry.px_per_metre = p;
+        }
         let ppe: Vec<(String, Ppe)> = persons.iter().map(|o| (o.id.clone(), st.ppe[&o.id].1.clone())).collect();
         let plain: Vec<Obj> = objs.iter().map(|o| o.0.clone()).collect();
-        let fz = build_merged_frame(&plain, &ppe, &tiles, &zones, &b.geometry, &sh.merged, camera, t, &HashSet::new());
+        let fz = build_merged_frame(&plain, &ppe, &tiles, &zones, &geometry, &sh.merged, camera, t, &HashSet::new());
         let decision = route(&fz.frame, &fz.unc, &sh.merged.rules, sh.merged.route_cap);
         let mut rf = decision.runtime_frame.clone();
         rf.t = t;
