@@ -93,7 +93,8 @@ HUE = dict(bg=[(0.85, 1.0, 1.08), (0.78, 0.97, 1.18), (1.08, 1.0, 0.86)],
            shirt=[(0.25, 0.32, 0.85), (0.6, 0.6, 0.62), (0.25, 0.55, 0.3), (0.85, 0.22, 0.18)],
            trousers=(0.3, 0.35, 0.55), hat=[(1.0, 0.9, 0.1), (1.0, 1.0, 1.0), (1.0, 0.55, 0.1)],
            reflector=[(1.0, 0.85, 0.1), (1.0, 0.5, 0.05), (1.0, 1.0, 0.9)],
-           forklift=(1.0, 0.82, 0.1), steel=(0.92, 1.0, 1.08), neutral=(1.0, 1.0, 1.0))
+           forklift=(1.0, 0.82, 0.1), steel=(0.92, 1.0, 1.08), neutral=(1.0, 1.0, 1.0),
+           goggles=[(0.35, 0.9, 1.25), (1.1, 0.95, 0.35), (0.6, 0.6, 0.65)])   # lens tint: clear-blue, amber, smoke
 
 def _disk(img, cx, cy, rx, ry, val, top_only=False, hue=None, col=None):
     H, W = img.shape
@@ -185,6 +186,10 @@ def render_scene(rng, S=128):
                     img[sy, x:x + w] += 0.1; hue[sy, x:x + w] = HUE["neutral"]
             img[y + h - 2:y + h, x:x + w] = body - 0.1
             _disk(img, cx, y + hd / 2, w * 0.36, hd / 2, body + 0.06, hue=hue, col=_pick(rng, HUE["skin"]))
+            gog = bool(rng.random() < 0.5)                      # safety goggles: a dark lens band across the eyes
+            if gog:
+                ey = int(y + hd * 0.45); gx0, gx1 = int(cx - w * 0.34), int(math.ceil(cx + w * 0.34))
+                img[ey:ey + 2, gx0:gx1] = 0.2; hue[ey:ey + 2, gx0:gx1] = _pick(rng, HUE["goggles"])
             hat = bool(rng.random() < 0.55); hb = None
             if hat:      # hardhat on head
                 r = w * 0.42
@@ -197,7 +202,7 @@ def render_scene(rng, S=128):
                 img[band[0]:band[1], xs] = 0.22 + rng.normal(0, 0.015, (band[1] - band[0], xs.stop - xs.start)); hue[band[0]:band[1], xs] = HUE["steel"]
             boxes.append((*b, P_)); occ.append(b)
             if hat and not occ_head: boxes.append((*hb, H_))  # detector GT = visible boxes only
-            persons.append(dict(box=b, hardhat=hat, vest=vest, head_occ=occ_head, torso_occ=occ_torso, dim=bool(dim), hat_box=hb,
+            persons.append(dict(box=b, hardhat=hat, vest=vest, goggles=gog, head_occ=occ_head, torso_occ=occ_torso, dim=bool(dim), hat_box=hb,
                                 torso_box=(int(x), int(y + hd), int(x + w), int(torso_end))))
             break
     for _ in range(rng.integers(0, 3) if rng.random() < 0.6 else 0):  # orphan reflectors
@@ -2176,9 +2181,10 @@ MCFG = dict(ppe_hw=(96, 48), tile_hw=(48, 48), epochs_ppe=4 if QUICK else 14, ep
             # raise = fail-safe alert (hazard rules), point = use the measured value (every alert still carries its
             # certain/deferred status). The runtime's min_seconds then confirms over time. Frame-level MCC: point is
             # highest (= NS-only for NEAR_FORKLIFT); raise trades about 0.15 MCC for fail-safe hazard alerts.
-            policy={"HELMET_RA": "hold", "VEST_RA": "hold", "NEAR_FORKLIFT": "raise", "FIRE_DECK": "raise", "SMOKE_DECK": "raise"})
+            policy={"HELMET_RA": "hold", "VEST_RA": "hold", "GOGGLES_RA": "hold", "NEAR_FORKLIFT": "raise", "FIRE_DECK": "raise",
+                    "SMOKE_DECK": "raise", "EDGE": "raise", "LIFT": "raise", "FALL": "raise"})
 NO, YES, UNK = 0, 1, 2
-PPE_HEADS = {"hardhat": ["no", "yes", "unknown"], "vest": ["no", "yes", "unknown"]}
+PPE_HEADS = {"hardhat": ["no", "yes", "unknown"], "vest": ["no", "yes", "unknown"], "goggles": ["no", "yes", "unknown"]}
 FIRE_HEADS = {"scene": ["none", "fire", "smoke"]}
 t_m = time.time()
 
@@ -2199,6 +2205,44 @@ EXTRA_RULES = [
           _rb("VisionGuard raises a high Work Authorisation alert (IOGP Life-Saving Rule 8) about the worker when:",
               "the worker is in the restricted-area", "the worker is not seen wearing a vest for at least 3 seconds"),
           "fof(vest_ra, axiom, ! [T, W, Z] : ( ( person(W) & restricted_area(Z) & in(W, Z, T) & ! [S] : (within(S, T, 3) => ~ (? [V] : (hi_vis_vest(V) & wear(W, V, S)))) ) => alert(work_authorisation, high, W, T) )).")]
+EXTRA_RULES.append(_rule("GOGGLES_RA", {"id": 8, "name": "Work Authorisation"},
+    "If a worker is in a restricted-area and does not wear goggles for at least 3 seconds then VisionGuard raises a high work-authorisation-alert for the worker.",
+    {"severity": "high", "subject": "W", "type": "work-authorisation-alert"},
+    [_W, _RA, {"var": "G", "kind": "class", "noun": "goggles", "detector": "goggles", "human": False, "scope": "negated", "min_count": None}],
+    [{"type": "spatial", "relation": "in", "detector": "inside_polygon", "subject": "W", "object": "Z", "negated": False, "min_seconds": None},
+     {"type": "association", "relation": "wear", "detector": "ppe_association", "subject": "W", "object": "G", "negated": True, "min_seconds": 3.0}],
+    _rb("VisionGuard raises a high Work Authorisation alert (IOGP Life-Saving Rule 8) about the worker when:",
+        "the worker is in the restricted-area", "the worker is not seen wearing goggles for at least 3 seconds"),
+    "fof(goggles_ra, axiom, ! [T, W, Z] : ( ( person(W) & restricted_area(Z) & in(W, Z, T) & ! [S] : (within(S, T, 3) => ~ (? [G] : (goggles(G) & wear(W, G, S)))) ) => alert(work_authorisation, high, W, T) ))."))
+# Rules that need a calibrated deck (Rust: vg360-core::deck, Rig Twin) or 3-D pose: exported, evaluated by the
+# Rust runtime on site; they cannot be scored on these 128-px synthetic frames (no deck, no falls), so they stay
+# unvalidated -> shadow under the approval + MCC gate until scored on site footage.
+EXTRA_RULES.append(_rule("EDGE", {"id": 4, "name": "Working at Height"},
+    "If a worker is near a height-zone then VisionGuard raises a critical working-at-height-alert for the worker.",
+    {"severity": "critical", "subject": "W", "type": "working-at-height-alert"},
+    [_W, {"var": "Z", "kind": "zone", "noun": "height-zone", "scope": "outer", "min_count": None}],
+    [{"type": "spatial", "relation": "near", "detector": "within_distance", "metres": 1.0, "subject": "W", "object": "Z", "negated": False, "min_seconds": None}],
+    _rb("VisionGuard raises a critical Working at Height alert (IOGP Life-Saving Rule 4) about the worker when:",
+        "the worker is near the height-zone (within 1 m)"),
+    "fof(edge, axiom, ! [T, W, Z] : ( ( person(W) & height_zone(Z) & near(W, Z, T) ) => alert(working_at_height, critical, W, T) ))."))
+EXTRA_RULES.append(_rule("LIFT", {"id": 6, "name": "Line of Fire"},
+    "If a worker is under a suspended-load for at least 3 seconds then VisionGuard raises a critical line-of-fire-alert for the worker.",
+    {"severity": "critical", "subject": "W", "type": "line-of-fire-alert"},
+    [_W, {"var": "S2", "kind": "class", "noun": "suspended-load", "detector": "suspended_load", "human": False, "scope": "inner", "min_count": None}],
+    [{"type": "spatial", "relation": "under", "detector": "below_footprint", "subject": "W", "object": "S2", "negated": False, "min_seconds": 3.0}],
+    _rb("VisionGuard raises a critical Line of Fire alert (IOGP Life-Saving Rule 6) about the worker when:",
+        "the worker is under a suspended-load for at least 3 seconds"),
+    "fof(lift, axiom, ! [T, W] : ( ( person(W) & ! [S] : (within(S, T, 3) => ? [L] : (suspended_load(L) & under(W, L, S))) ) => alert(line_of_fire, critical, W, T) ))."))
+EXTRA_RULES.append(_rule("FALL", {"id": 4, "name": "Working at Height"},
+    "If a fallen-person is in a walkway for at least 2 seconds then VisionGuard raises a high person-down-alert for the fallen-person.",
+    {"severity": "high", "subject": "W", "type": "person-down-alert"},
+    [{"var": "W", "kind": "class", "noun": "fallen-person", "detector": "fall_pose", "human": True, "scope": "outer", "min_count": None},
+     {"var": "Z", "kind": "zone", "noun": "walkway", "scope": "outer", "min_count": None}],
+    [{"type": "spatial", "relation": "in", "detector": "inside_polygon", "subject": "W", "object": "Z", "negated": False, "min_seconds": 2.0}],
+    _rb("VisionGuard raises a high person-down alert about the fallen-person when:",
+        "the fallen-person is in the walkway for at least 2 seconds"),
+    "fof(fall, axiom, ! [T, W, Z] : ( ( fall_pose(W) & walkway(Z) & ! [S] : (within(S, T, 2) => in(W, Z, S)) ) => alert(person_down, high, W, T) ))."))
+DECK_ONLY_RULES = {"EDGE", "LIFT", "FALL"}
 for _rid, _noun, _sev in (("FIRE_DECK", "flame", "critical"), ("SMOKE_DECK", "smoke", "high")):
     EXTRA_RULES.append(_rule(_rid, {"id": 5, "name": "Hot Work"},
         f"If a {_noun} is in an exclusion-zone for at least 1 second then VisionGuard raises a {_sev} hot-work-alert for the {_noun}.",
@@ -2211,8 +2255,10 @@ for _rid, _noun, _sev in (("FIRE_DECK", "flame", "critical"), ("SMOKE_DECK", "sm
 _ids = {r["id"] for r in IOGP_RULES}
 MERGED_CFG = dict(IOGP_CFG, rules=IOGP_RULES + [r for r in EXTRA_RULES if r["id"] not in _ids])
 MERGED_RULES = MERGED_CFG["rules"]
-M_ALERTS = ALERTS + [r["id"] for r in EXTRA_RULES if r["id"] not in ALERTS]
-DECK_ZONES = [dict(id="Deck-All", zone="exclusion-zone")]     # whole frame; replace with site polygons / permit signal
+M_ALERTS = ALERTS + [r["id"] for r in EXTRA_RULES if r["id"] not in ALERTS and r["id"] not in DECK_ONLY_RULES]
+GEN_RULES = ["HELMET_RA", "NEAR_FORKLIFT", "VEST_RA", "FIRE_DECK", "SMOKE_DECK"]   # section 15 compares on these (the single model has no goggles)
+DECK_ZONES = [dict(id="Deck-All", zone="exclusion-zone"),   # whole frame; replace with site polygons / permit signal
+              dict(id="Deck", zone="walkway")]               # the walkway a fallen person is on (FALL; facts from the Rust pose model)
 print(f"\n=== merged rule set: {len(MERGED_RULES)} rules, evaluated: {M_ALERTS} ===")
 
 RELEVANT = {(c["relation"], ent[c["subject"]].get("detector") or ent[c["subject"]].get("noun"),
@@ -2260,7 +2306,8 @@ def win_moved(gray, prev):
     s_, t = CFG["tile_stride"], CFG["tile"]; S = gray.shape[0]; st = win_starts(S)
     d = np.abs(gray - prev).reshape(S // s_, s_, S // s_, s_).mean((1, 3)) > MCFG["tile_motion_thr"]
     return np.array([d[y // s_:(y + t) // s_, x // s_:(x + t) // s_].any() for y in st for x in st])
-def ppe_label(p): return [UNK if p["head_occ"] else (YES if p["hardhat"] else NO), UNK if p["torso_occ"] else (YES if p["vest"] else NO)]
+def ppe_label(p): return [UNK if p["head_occ"] else (YES if p["hardhat"] else NO), UNK if p["torso_occ"] else (YES if p["vest"] else NO),
+                          UNK if p["head_occ"] else (YES if p.get("goggles") else NO)]
 
 def ppe_data(split, jitter, seed):
     rng_ = np.random.default_rng(seed); X, Y = [], []
@@ -2380,7 +2427,7 @@ def cls_calibrate(logits, Y, heads, alarm):
             sc = np.array([matthews_corrcoef(truth, ((p[:, a] >= t) & notunk).astype(int)) for t in grid])
             out[k]["tau"][names[a]] = float(np.median(grid[sc >= sc.max() - MCFG["mcc_tie_tol"]])); out[k]["mcc"][names[a]] = float(sc.max())
     return out
-CAL_PPE = cls_calibrate(predict_torch(ppe_model, ppe_va[0]), ppe_va[1], PPE_HEADS, {"hardhat": [NO, YES], "vest": [NO, YES]})
+CAL_PPE = cls_calibrate(predict_torch(ppe_model, ppe_va[0]), ppe_va[1], PPE_HEADS, {"hardhat": [NO, YES], "vest": [NO, YES], "goggles": [NO, YES]})
 CAL_FIRE = cls_calibrate(predict_torch(fire_model, fire_va[0]), fire_va[1], FIRE_HEADS, {"scene": [1, 2]})
 print("crop/tile calibration (T, tau, MCC):", json.dumps({**CAL_PPE, **CAL_FIRE}, default=lambda x: round(x, 3)))
 
@@ -2487,6 +2534,10 @@ def build_merged_frame(objs, ppe, tiles, camera="CAM-SYN", t=0.0, rescued=()):
             objects.append({"id": f"vc_{pid}", "class": "hi_vis_vest"}); facts.append(("wear", pid, f"vc_{pid}"))
         elif st["vest"] == "unknown":
             objects.append({"id": f"vu_{pid}", "class": "hi_vis_vest"}); unc.append(dict(f=("wear", pid, f"vu_{pid}"), point=False, kind="ppe"))
+        if st.get("goggles") == "yes":
+            objects.append({"id": f"gc_{pid}", "class": "goggles"}); facts.append(("wear", pid, f"gc_{pid}"))
+        elif st.get("goggles") == "unknown":
+            objects.append({"id": f"gu_{pid}", "class": "goggles"}); unc.append(dict(f=("wear", pid, f"gu_{pid}"), point=False, kind="ppe"))
     for (r, c), st in tiles.items():
         if st["state"] == "none": continue
         oid = f"{st['cls']}_{r}_{c}"; objects.append({"id": oid, "class": "flame" if st["cls"] == "fire" else "smoke"})
@@ -2571,6 +2622,7 @@ def gt_alerts_from_extra(ex):
     for k, p in enumerate(ex["persons"]):
         if p["hardhat"]: objects.append({"id": f"hh{k}", "class": "hardhat"}); facts.append(["wear", f"p{k}", f"hh{k}"])
         if p["vest"]: objects.append({"id": f"v{k}", "class": "hi_vis_vest"}); facts.append(["wear", f"p{k}", f"v{k}"])
+        if p.get("goggles"): objects.append({"id": f"g{k}", "class": "goggles"}); facts.append(["wear", f"p{k}", f"g{k}"])
     n = ex["tiles"].shape[0]
     for r in range(n):
         for c in range(n):
@@ -2732,7 +2784,7 @@ BUNDLE_JSON = dict(
     det=dict(model=f"detector_gray_{PREC['det']}.xml", img=CFG["img"], strides=CFG["strides"], T=float(BEST_T),
              tau=[float(BEST_TAU[c]) for c in range(C)], min_score=0.05, nms_iou=0.5, boost_ratio=CFG["boost_ratio"],
              precision=PREC["det"]),
-    ppe=dict(model=f"ppe_{PREC['ppe']}.xml", hw=list(MCFG["ppe_hw"]), cal=CAL_PPE),
+    ppe=dict(model=f"ppe_{PREC['ppe']}.xml", hw=list(MCFG["ppe_hw"]), cal=CAL_PPE, heads=list(PPE_HEADS)),
     fire=dict(model=f"fire_{PREC['fire']}.xml", hw=list(MCFG["tile_hw"]), cal=CAL_FIRE["scene"],
               tile=CFG["tile"], tile_stride=CFG["tile_stride"]),
     geometry=dict(px_per_metre=PX_PER_METRE, near_m=NEAR_M, jitter_px=JITTER_PX, calib_eps_m=CALIB_EPS_M),
@@ -2749,6 +2801,18 @@ BUNDLE_JSON = dict(
     metrics=dict(precision=PREC, bench=BENCH, ppe_crop_mcc_test=MREP.get("ppe_crop_mcc_test"),
                  rules=MREP.get("rules"), lean=dict(ns=LEAN_REPORT.get("status"), routing=MREP["routing_lean"]["status"])))
 json.dump(sanitize(BUNDLE_JSON), open(os.path.join(BUNDLE_DIR, "bundle.json"), "w"), indent=1)
+# ---- validation.json: per-rule MCC on the held-out test (12g), for the Rust approval + MCC gate. A rule
+# raises alarms only when approved in iogp-editor (four-eyes) AND its MCC clears the floor of its severity
+# (critical 0.85 / high 0.75 / else 0.60). Deck-only rules (EDGE, LIFT, FALL) are not scored here.
+def _tier(sev): return {"critical": ("P1", 0.85), "high": ("P2", 0.75)}.get(sev, ("P3", 0.60))
+_val = {}
+for _k in M_ALERTS:
+    _y = np.array(EV[_k]["y"], bool); _m = np.array(EV[_k]["merged"], bool)
+    _sev = next(r["alert"]["severity"] for r in MERGED_RULES if r["id"] == _k); _tr, _fl = _tier(_sev)
+    _val[_k] = dict(id=_k, severity=_sev, tier=_tr, floor=_fl, mcc=MREP["rules"][_k]["mcc_merged"],
+                    cm=[int((_y & _m).sum()), int((~_y & _m).sum()), int((_y & ~_m).sum()), int((~_y & ~_m).sum())])
+json.dump(sanitize(dict(config="config.json", rules=_val, validated_on=f"notebook held-out synthetic test, {len(EV[M_ALERTS[0]]['y'])} frames (QUICK={QUICK}); per-frame alert MCC of the merged system vs rules on true attributes")),
+          open(os.path.join(BUNDLE_DIR, "validation.json"), "w"), indent=1)
 
 # ---- golden: the deployed pipeline (OpenVINO IR, the chosen precision) on test scenes, gate off ----
 def _png(path, u8):
@@ -2768,7 +2832,7 @@ for _k, (_img, _) in enumerate(test_set[: (12 if QUICK else 60)]):
         png=f"frame_{_k:03d}.png",
         objects=[dict(id=i, cls=v["cls"], box=v["box"], score=v["score"], boosted=v.get("boosted"), orphan=bool(v.get("orphan")))
                  for i, v in _o["objects"].items()],
-        ppe={i: dict(hardhat=v["hardhat"], vest=v["vest"], helmet_fused=v.get("helmet_fused")) for i, v in _o["ppe"].items()},
+        ppe={i: dict(hardhat=v["hardhat"], vest=v["vest"], goggles=v.get("goggles"), helmet_fused=v.get("helmet_fused")) for i, v in _o["ppe"].items()},
         tiles={k: dict(cls=v["cls"], state=v["state"]) for k, v in _o["tiles"].items()},
         uncertain=[dict(fact=u["fact"], kind=u["kind"], point=u["point"], policy=u["policy"]) for u in _o["uncertain_facts"]],
         rescued=_o["rescued"],
@@ -3127,6 +3191,9 @@ def _draw_person(img, hue, x, y, w, h, a):
             img[sy, x:x + w] += 0.1; hue[sy, x:x + w] = HUE["neutral"]
     img[y + h - 2:y + h, x:x + w] = body - 0.1
     _disk(img, cx, y + hd / 2, w * 0.36, hd / 2, body + 0.06, hue=hue, col=a["skin"])
+    if a.get("gog"):
+        ey = int(y + hd * 0.45); gx0, gx1 = int(cx - w * 0.34), int(math.ceil(cx + w * 0.34))
+        img[ey:ey + 2, gx0:gx1] = 0.2; hue[ey:ey + 2, gx0:gx1] = a["gogc"]
     if a["hat"]:
         r = w * 0.42; _disk(img, cx, y + r * 0.8, r, r * 0.8, 0.96, top_only=True, hue=hue, col=a["hatc"])
     return hd, torso_end
@@ -3147,6 +3214,7 @@ def make_sequence(seed):
         vest = bool(rng_.random() < 0.5)
         agents.append(dict(kind="person", id=f"gp{k}", x=float(rng_.integers(2, W - w - 2)), y=float(rng_.integers(10, H - h - 2)), w=w, h=h,
                            vx=sp * np.cos(ang), vy=sp * np.sin(ang), hat=bool(rng_.random() < 0.55), vest=vest, dim=bool(rng_.random() < 0.3),
+                           gog=bool(rng_.random() < 0.5), gogc=_pick(rng_, HUE["goggles"]),
                            skin=_pick(rng_, HUE["skin"]), torso=_pick(rng_, HUE["vest"] if vest else HUE["shirt"]), hatc=_pick(rng_, HUE["hat"]), rng=rng_))
     for k in range(rng_.integers(1, 3) if rng_.random() < CCFG["p_forklift"] else 0):
         w, h = int(rng_.integers(30, 42)), int(rng_.integers(20, 28)); sp = rng_.uniform(3, 6) * rng_.choice([-1, 1])
@@ -3201,7 +3269,7 @@ def render_seq_frame(Sq, t):
     for a in Sq["agents"]:
         if a["kind"] != "person": continue
         x, y, w, h, hd, te = bands[a["id"]]
-        gt["persons"].append(dict(id=a["id"], box=(x, y, x + w, y + h), hardhat=a["hat"], vest=a["vest"],
+        gt["persons"].append(dict(id=a["id"], box=(x, y, x + w, y + h), hardhat=a["hat"], vest=a["vest"], goggles=a.get("gog", False),
                                   head_occ=covered(x, w, max(0, y - 2), y + hd), torso_occ=covered(x, w, y + hd + 1, te)))
     nr, nc = H // T, W // T; tiles = np.zeros((nr, nc), np.int64)
     for r in range(nr):
@@ -3222,6 +3290,7 @@ def gt_canvas_frame(gt, t, cam):
     for p in gt["persons"]:
         if p["hardhat"]: objects.append({"id": f"hh_{p['id']}", "class": "hardhat"}); facts.append(["wear", p["id"], f"hh_{p['id']}"])
         if p["vest"]: objects.append({"id": f"v_{p['id']}", "class": "hi_vis_vest"}); facts.append(["wear", p["id"], f"v_{p['id']}"])
+        if p.get("goggles"): objects.append({"id": f"g_{p['id']}", "class": "goggles"}); facts.append(["wear", p["id"], f"g_{p['id']}"])
     nr, nc = gt["tiles"].shape
     for r in range(nr):
         for c in range(nc):
@@ -3591,7 +3660,7 @@ if RUN_GEN:
         torch.manual_seed(seed); np.random.seed(seed)
         ppe = train_cls(PPE_HEADS, ppe_tr, ppe_va, MCFG["epochs_ppe"], f"PPE {tag}", strong=aug)
         fire = train_cls(FIRE_HEADS, fire_tr, fire_va, MCFG["epochs_fire"], f"FIRE {tag}", strong=aug, zoom=aug)
-        cal_ppe = cls_calibrate(predict_torch(ppe, ppe_va[0]), ppe_va[1], PPE_HEADS, {"hardhat": [NO, YES], "vest": [NO, YES]})
+        cal_ppe = cls_calibrate(predict_torch(ppe, ppe_va[0]), ppe_va[1], PPE_HEADS, {"hardhat": [NO, YES], "vest": [NO, YES], "goggles": [NO, YES]})
         cal_fire = cls_calibrate(predict_torch(fire, fire_va[0]), fire_va[1], FIRE_HEADS, {"scene": [1, 2]})
         single = train_single(seed, aug); T6_, tau6 = calibrate6(single)
         return dict(det=det, T=T, tau=tau, ppe=ppe.eval(), fire=fire.eval(), cal_ppe=cal_ppe, cal_fire=cal_fire, single=single, T6=T6_, tau6=tau6)
@@ -3606,7 +3675,7 @@ if RUN_GEN:
     for vname, sd, aug in VARIANTS:
         Bd = make_bundle(sd, aug); GEN[vname] = {}
         for sname in STRESS:
-            rng_s = np.random.default_rng(777); Y = {k: [] for k in M_ALERTS}; acc = {x: {k: [] for k in M_ALERTS} for x in ("system", "system_point", "single")}
+            rng_s = np.random.default_rng(777); Y = {k: [] for k in GEN_RULES}; acc = {x: {k: [] for k in GEN_RULES} for x in ("system", "system_point", "single")}
             for img, _ in subset:
                 g, rgb, ex = stress(sname, img, XTRA[id(img)], rng_s); gt = gt_alerts_from_extra(ex)
                 o = system_decide(Bd, g, rgb); sa = single_alerts(rgb, Bd["single"], Bd["T6"], Bd["tau6"])
@@ -3618,15 +3687,15 @@ if RUN_GEN:
                         for sysn, dd in (("system", [tuple(d["box"]) for d in ds if d["cls"] == cid]), ("single", [tuple(q["box"]) for q in d6 if q["cls"] == cid])):
                             h_, n_ = _recall(gtb, dd); key = (vname, sname, sysn, cname)
                             RECALL[key] = (RECALL.get(key, (0, 0))[0] + h_, RECALL.get(key, (0, 0))[1] + n_)
-                for k in M_ALERTS:
+                for k in GEN_RULES:
                     Y[k].append(k in gt); acc["system"][k].append(any(r == k for r, _ in o["raised"]))
                     acc["system_point"][k].append(any(r == k for r, _ in o["point"])); acc["single"][k].append(k in sa)
-            GEN[vname][sname] = {x: {k: mcc(np.array(Y[k]), np.array(v[k]))[0] for k in M_ALERTS} for x, v in acc.items()}
+            GEN[vname][sname] = {x: {k: mcc(np.array(Y[k]), np.array(v[k]))[0] for k in GEN_RULES} for x, v in acc.items()}
         print(f"[generalization] {vname} done ({time.time()-t_g:.0f}s)", flush=True)
         json.dump(sanitize(GEN), open(os.path.join(OUT, "generalization_partial.json"), "w"), indent=1)   # survives a restart
         LAST_SINGLE = Bd["single"]
 
-    mean5 = lambda d: float(np.mean([d[k] for k in M_ALERTS]))
+    mean5 = lambda d: float(np.mean([d[k] for k in GEN_RULES]))
     AUGV = [v for v, _, a in VARIANTS if a]
     def agg(sys_, sname):
         xs = [mean5(GEN[v][sname][sys_]) for v in AUGV]; return float(np.mean(xs)), float(np.std(xs))
@@ -3641,10 +3710,10 @@ if RUN_GEN:
     tot = {k: float(np.mean([rows[s_][i] for s_ in STRESS])) for k, i in (("sn", 0), ("sa", 1), ("gn", 3), ("ga", 4))}
     print(f"{'MEAN (' + str(len(STRESS)) + ')':12s} {tot['sn']:14.3f} {tot['sa']:16.3f} {tot['gn']:14.3f} {tot['ga']:16.3f}")
     print(f"\nper-rule MCC, aug models (mean over seeds), system (point) | single:")
-    print(f"{'condition':12s} " + " ".join(f"{k[:9]:>15s}" for k in M_ALERTS))
+    print(f"{'condition':12s} " + " ".join(f"{k[:9]:>15s}" for k in GEN_RULES))
     for sname in STRESS:
         cells = []
-        for k in M_ALERTS:
+        for k in GEN_RULES:
             sv = np.mean([GEN[v][sname]["system_point"][k] for v in AUGV]); gv = np.mean([GEN[v][sname]["single"][k] for v in AUGV])
             cells.append(f"{sv:6.3f} | {gv:5.3f}")
         print(f"{sname:12s} " + " ".join(f"{c:>15s}" for c in cells))

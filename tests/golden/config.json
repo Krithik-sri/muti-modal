@@ -189,6 +189,216 @@
    "fol": "fof(vest_ra, axiom, ! [T, W, Z] : ( ( person(W) & restricted_area(Z) & in(W, Z, T) & ! [S] : (within(S, T, 3) => ~ (? [V] : (hi_vis_vest(V) & wear(W, V, S)))) ) => alert(work_authorisation, high, W, T) ))."
   },
   {
+   "id": "GOGGLES_RA",
+   "lsr": {
+    "id": 8,
+    "name": "Work Authorisation"
+   },
+   "text": "If a worker is in a restricted-area and does not wear goggles for at least 3 seconds then VisionGuard raises a high work-authorisation-alert for the worker.",
+   "alert": {
+    "severity": "high",
+    "subject": "W",
+    "type": "work-authorisation-alert"
+   },
+   "entities": [
+    {
+     "var": "W",
+     "kind": "class",
+     "noun": "worker",
+     "detector": "person",
+     "human": true,
+     "scope": "outer",
+     "min_count": null
+    },
+    {
+     "var": "Z",
+     "kind": "zone",
+     "noun": "restricted-area",
+     "scope": "outer",
+     "min_count": null
+    },
+    {
+     "var": "G",
+     "kind": "class",
+     "noun": "goggles",
+     "detector": "goggles",
+     "human": false,
+     "scope": "negated",
+     "min_count": null
+    }
+   ],
+   "conditions": [
+    {
+     "type": "spatial",
+     "relation": "in",
+     "detector": "inside_polygon",
+     "subject": "W",
+     "object": "Z",
+     "negated": false,
+     "min_seconds": null
+    },
+    {
+     "type": "association",
+     "relation": "wear",
+     "detector": "ppe_association",
+     "subject": "W",
+     "object": "G",
+     "negated": true,
+     "min_seconds": 3.0
+    }
+   ],
+   "readback": [
+    "VisionGuard raises a high Work Authorisation alert (IOGP Life-Saving Rule 8) about the worker when:",
+    "the worker is in the restricted-area",
+    "the worker is not seen wearing goggles for at least 3 seconds"
+   ],
+   "fol": "fof(goggles_ra, axiom, ! [T, W, Z] : ( ( person(W) & restricted_area(Z) & in(W, Z, T) & ! [S] : (within(S, T, 3) => ~ (? [G] : (goggles(G) & wear(W, G, S)))) ) => alert(work_authorisation, high, W, T) ))."
+  },
+  {
+   "id": "EDGE",
+   "lsr": {
+    "id": 4,
+    "name": "Working at Height"
+   },
+   "text": "If a worker is near a height-zone then VisionGuard raises a critical working-at-height-alert for the worker.",
+   "alert": {
+    "severity": "critical",
+    "subject": "W",
+    "type": "working-at-height-alert"
+   },
+   "entities": [
+    {
+     "var": "W",
+     "kind": "class",
+     "noun": "worker",
+     "detector": "person",
+     "human": true,
+     "scope": "outer",
+     "min_count": null
+    },
+    {
+     "var": "Z",
+     "kind": "zone",
+     "noun": "height-zone",
+     "scope": "outer",
+     "min_count": null
+    }
+   ],
+   "conditions": [
+    {
+     "type": "spatial",
+     "relation": "near",
+     "detector": "within_distance",
+     "metres": 1.0,
+     "subject": "W",
+     "object": "Z",
+     "negated": false,
+     "min_seconds": null
+    }
+   ],
+   "readback": [
+    "VisionGuard raises a critical Working at Height alert (IOGP Life-Saving Rule 4) about the worker when:",
+    "the worker is near the height-zone (within 1 m)"
+   ],
+   "fol": "fof(edge, axiom, ! [T, W, Z] : ( ( person(W) & height_zone(Z) & near(W, Z, T) ) => alert(working_at_height, critical, W, T) ))."
+  },
+  {
+   "id": "LIFT",
+   "lsr": {
+    "id": 6,
+    "name": "Line of Fire"
+   },
+   "text": "If a worker is under a suspended-load for at least 3 seconds then VisionGuard raises a critical line-of-fire-alert for the worker.",
+   "alert": {
+    "severity": "critical",
+    "subject": "W",
+    "type": "line-of-fire-alert"
+   },
+   "entities": [
+    {
+     "var": "W",
+     "kind": "class",
+     "noun": "worker",
+     "detector": "person",
+     "human": true,
+     "scope": "outer",
+     "min_count": null
+    },
+    {
+     "var": "S2",
+     "kind": "class",
+     "noun": "suspended-load",
+     "detector": "suspended_load",
+     "human": false,
+     "scope": "inner",
+     "min_count": null
+    }
+   ],
+   "conditions": [
+    {
+     "type": "spatial",
+     "relation": "under",
+     "detector": "below_footprint",
+     "subject": "W",
+     "object": "S2",
+     "negated": false,
+     "min_seconds": 3.0
+    }
+   ],
+   "readback": [
+    "VisionGuard raises a critical Line of Fire alert (IOGP Life-Saving Rule 6) about the worker when:",
+    "the worker is under a suspended-load for at least 3 seconds"
+   ],
+   "fol": "fof(lift, axiom, ! [T, W] : ( ( person(W) & ! [S] : (within(S, T, 3) => ? [L] : (suspended_load(L) & under(W, L, S))) ) => alert(line_of_fire, critical, W, T) ))."
+  },
+  {
+   "id": "FALL",
+   "lsr": {
+    "id": 4,
+    "name": "Working at Height"
+   },
+   "text": "If a fallen-person is in a walkway for at least 2 seconds then VisionGuard raises a high person-down-alert for the fallen-person.",
+   "alert": {
+    "severity": "high",
+    "subject": "W",
+    "type": "person-down-alert"
+   },
+   "entities": [
+    {
+     "var": "W",
+     "kind": "class",
+     "noun": "fallen-person",
+     "detector": "fall_pose",
+     "human": true,
+     "scope": "outer",
+     "min_count": null
+    },
+    {
+     "var": "Z",
+     "kind": "zone",
+     "noun": "walkway",
+     "scope": "outer",
+     "min_count": null
+    }
+   ],
+   "conditions": [
+    {
+     "type": "spatial",
+     "relation": "in",
+     "detector": "inside_polygon",
+     "subject": "W",
+     "object": "Z",
+     "negated": false,
+     "min_seconds": 2.0
+    }
+   ],
+   "readback": [
+    "VisionGuard raises a high person-down alert about the fallen-person when:",
+    "the fallen-person is in the walkway for at least 2 seconds"
+   ],
+   "fol": "fof(fall, axiom, ! [T, W, Z] : ( ( fall_pose(W) & walkway(Z) & ! [S] : (within(S, T, 2) => in(W, Z, S)) ) => alert(person_down, high, W, T) ))."
+  },
+  {
    "id": "FIRE_DECK",
    "lsr": {
     "id": 5,

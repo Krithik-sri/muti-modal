@@ -32,6 +32,13 @@ pub struct PpeCfg {
     /// (h, w)
     pub hw: (usize, usize),
     pub cal: BTreeMap<String, HeadCal>,
+    /// output heads in order, 3 logits each ([no, yes, unknown])
+    #[serde(default = "ppe_heads")]
+    pub heads: Vec<String>,
+}
+
+fn ppe_heads() -> Vec<String> {
+    vec!["hardhat".into(), "vest".into()]
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
