@@ -1,0 +1,11 @@
+[package]
+name = "vg360-core"
+description = "VG360 inference logic without a model runtime: bundle format, MiniYOLOX decode/NMS, Lean-mirrored integer geometry and jitter certificates, adapter, fusion, three-valued routing, Pillow-identical image ops."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+iogp-runtime.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "vg360-engine"
+description = "VG360 inference on the CPU through OpenVINO: the 128-px frame pipeline (detector -> soft filter -> PPE crops -> fire/smoke windows -> fusion -> routing -> iogp-runtime) and the camera pipeline (tile-delta regions, tamserve-boxes ByteTrack, PPE per track, gated tiles)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+vg360-core = { path = "../vg360-core" }
+serde.workspace = true
+serde_json.workspace = true
+openvino.workspace = true
+tamserve-boxes.workspace = true
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
