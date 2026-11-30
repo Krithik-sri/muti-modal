@@ -1,0 +1,20 @@
+[package]
+name = "vg360-calib"
+description = "VG360 rig camera calibration in Rust (port of notebooks/vg360_rig_calibration): line segments (LSD), vanishing points, AprilTag bundle adjustment, GA alignment, deck coverage, twin camera records, calibration guard (tamper classifier, metric deck shift, Lean-proved state machine)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+nalgebra = { version = "0.33", default-features = false, features = ["std"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+kornia-apriltag = "0.2"
+kornia-image = "0.2"
+vg360-geom.workspace = true
+vg360-vision.workspace = true
+
+[[bin]]
+name = "vg360-calib"
+path = "src/main.rs"
