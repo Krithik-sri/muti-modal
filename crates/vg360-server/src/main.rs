@@ -11,7 +11,6 @@
 //! through the frame pipeline. Either way a stateful iogp-runtime per camera applies `min_seconds`, grace
 //! and cooldown, and `runtime_events` carries what it raised or cleared, with proofs. The assistant
 //! message's content is the result as a JSON string (as the notebook's endpoint returns it).
-use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -25,8 +24,15 @@ use vg360_engine::vg360_core::imageops::{resize_bilinear, Rgb};
 use vg360_engine::vg360_core::iogp_runtime::fast::Engine as Runtime;
 use vg360_engine::{CameraPipeline, FramePipeline};
 
+mod console;
+mod evidence;
+mod live;
 #[cfg(feature = "cameras")]
 mod site;
+mod twin;
+
+use evidence::Evidence;
+use live::{Live, Signals};
 
 pub(crate) struct Engine {
     frame: FramePipeline,
@@ -38,6 +44,63 @@ pub(crate) struct Engine {
 
 pub(crate) type Shared = Arc<Mutex<Engine>>;
 type Status = Arc<Mutex<std::collections::BTreeMap<String, Value>>>;
+
+/// One configured camera, as the console shows it.
+pub(crate) struct CamInfo {
+    pub name: String,
+    pub source: String,
+    pub twin_camera: Option<String>,
+    pub calibrated: bool,
+    pub zones: usize,
+    pub px_per_metre: Option<f64>,
+}
+
+/// What the console and the twin endpoints need to know about the site.
+pub(crate) struct SiteInfo {
+    pub name: String,
+    pub cameras: Vec<CamInfo>,
+    pub twin: Option<Value>,
+    pub twin_applied_at: Option<String>,
+    /// where an applied twin is saved (None: not saved)
+    pub twin_path: Option<std::path::PathBuf>,
+    pub nouns: std::collections::BTreeMap<String, String>,
+    pub guard: bool,
+    pub guard_text: String,
+}
+
+/// Everything the HTTP side shares.
+pub(crate) struct App {
+    pub engine: Shared,
+    pub status: Status,
+    pub live: Arc<Live>,
+    pub evidence: Arc<Evidence>,
+    pub site: Mutex<SiteInfo>,
+    /// last (guard label, mode) per camera, to record changes
+    pub guard_seen: Mutex<HashMap<String, (String, String)>>,
+    /// rules whose alerts are recorded but not sounded
+    pub shadow: std::collections::HashSet<String>,
+}
+
+impl App {
+    fn new(engine: Engine, evidence: Evidence, site: SiteInfo, shadow: Vec<String>) -> AppRef {
+        // provenance of this deployment: rule set and models
+        let b = &engine.frame.sh.bundle;
+        let models = [("detector", &b.det.model), ("ppe", &b.ppe.model), ("fire", &b.fire.model)]
+            .iter()
+            .map(|(n, m)| (n.to_string(), evidence::model_sha(&b.path(m)), json!({"file": m, "metrics": b.metrics})))
+            .collect();
+        evidence.provenance(&engine.config, engine.rule_ids(), models);
+        Arc::new(App {
+            engine: Arc::new(Mutex::new(engine)),
+            status: Status::default(),
+            live: Arc::new(Live::default()),
+            evidence: Arc::new(evidence),
+            site: Mutex::new(site),
+            guard_seen: Mutex::new(HashMap::new()),
+            shadow: shadow.into_iter().collect(),
+        })
+    }
+}
 
 pub(crate) fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
@@ -83,11 +146,32 @@ fn rule_status(d: &Value) -> (Vec<Value>, Vec<Value>) {
 }
 
 impl Engine {
-    pub(crate) fn analyse(&mut self, rgb: Rgb, camera: &str, t: f64) -> Result<Value, String> {
+    pub(crate) fn rule_ids(&self) -> Vec<String> {
+        self.frame.sh.merged.rules.iter().map(|r| r.id.clone()).collect()
+    }
+
+    /// (id, LSR, alert, routing policy, text) per rule.
+    pub(crate) fn rules_table(&self) -> Vec<(String, String, String, String, String)> {
+        let m = &self.frame.sh.merged;
+        m.rules
+            .iter()
+            .map(|r| {
+                let pol = m.policy.get(&r.id).map(|p| format!("{p:?}").to_lowercase()).unwrap_or_else(|| "hold".into());
+                (r.id.clone(), format!("{} {}", r.alert.lsr, r.alert.rule), r.alert.noun.clone(), pol, r.text.clone())
+            })
+            .collect()
+    }
+
+    pub(crate) fn set_signals(&mut self, names: Vec<String>) {
+        self.camera.signals = names;
+    }
+
+    /// Analyse one picture; returns the result and the frame it was analysed at (for the console).
+    pub(crate) fn analyse(&mut self, rgb: &Rgb, camera: &str, t: f64) -> Result<(Value, Rgb), String> {
         let img = self.frame.sh.bundle.det.img;
         let (w32, h32) = (rgb.w / 32 * 32, rgb.h / 32 * 32);
         if w32 > img && h32 > img {
-            let rgb = if (w32, h32) != (rgb.w, rgb.h) { resize_bilinear(&rgb, w32, h32) } else { rgb };
+            let rgb = if (w32, h32) != (rgb.w, rgb.h) { resize_bilinear(rgb, w32, h32) } else { rgb.clone() };
             let o = self.camera.step(&mut self.frame.sh, camera, &rgb, t)?;
             let mut v = serde_json::to_value(&o).map_err(|e| e.to_string())?;
             let (alerts, held) = rule_status(&v["decision"]);
@@ -98,9 +182,12 @@ impl Engine {
             m.insert("held".into(), Value::Array(held));
             let ev = m.remove("events").unwrap_or(Value::Null);
             m.insert("runtime_events".into(), ev);
-            return Ok(v);
+            let ft = self.frame.sh.bundle.fire.tile;
+            m.insert("tile_px".into(), json!(ft));
+            m.insert("tile_stride".into(), json!(ft));
+            return Ok((v, rgb));
         }
-        let rgb = if (rgb.w, rgb.h) != (img, img) { resize_bilinear(&rgb, img, img) } else { rgb };
+        let rgb = if (rgb.w, rgb.h) != (img, img) { resize_bilinear(rgb, img, img) } else { rgb.clone() };
         let o = self.frame.run(&rgb, camera, t, None)?;
         let rt = match self.runtimes.entry(camera.to_string()) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -110,6 +197,13 @@ impl Engine {
         };
         let mut f = o.decision.runtime_frame.clone();
         f.t = t;
+        for sg in &self.camera.signals {
+            f.objects.push(vg360_engine::vg360_core::iogp_runtime::reference::Object {
+                id: sg.clone(),
+                signal: Some(sg.clone()),
+                ..Default::default()
+            });
+        }
         let events = rt.step(&f);
         let mut v = serde_json::to_value(&o).map_err(|e| e.to_string())?;
         let (alerts, held) = rule_status(&v["decision"]);
@@ -119,7 +213,9 @@ impl Engine {
         m.insert("alerts".into(), Value::Array(alerts));
         m.insert("held".into(), Value::Array(held));
         m.insert("runtime_events".into(), serde_json::to_value(events).unwrap());
-        Ok(v)
+        m.insert("tile_px".into(), json!(self.frame.sh.bundle.fire.tile));
+        m.insert("tile_stride".into(), json!(self.frame.sh.bundle.fire.tile_stride));
+        Ok((v, rgb))
     }
 }
 
@@ -127,12 +223,43 @@ fn err(code: StatusCode, msg: impl Into<String>) -> Response {
     (code, Json(json!({"error": {"message": msg.into(), "type": "invalid_request_error"}}))).into_response()
 }
 
-async fn models(State(e): State<Shared>) -> Json<Value> {
-    let id = e.lock().unwrap().model_id.clone();
-    Json(json!({"object": "list", "data": [{"id": id, "object": "model", "owned_by": "innoura"}]}))
+/// Analyse one picture and feed the console: live frame, alerts with snapshots and evidence, guard changes.
+pub(crate) fn process(app: &App, rgb: &Rgb, camera: &str, t: f64) -> Result<Value, String> {
+    let (v, frame) = app.engine.lock().unwrap().analyse(rgb, camera, t)?;
+    app.live.frame(camera, &v, &frame);
+    let guard = &v["guard"];
+    if !guard.is_null() {
+        let now = (guard["label"].to_string(), guard["mode"].to_string());
+        let mut last = app.guard_seen.lock().unwrap();
+        if last.get(camera) != Some(&now) {
+            last.insert(camera.to_string(), now);
+            app.evidence.camera_event(camera, "camera-guard-changed",
+                json!({"t": t, "status": guard["status"], "label": guard["label"], "analytics": guard["mode"], "pose": guard["pose"], "inliers": guard["inliers"]}));
+        }
+    }
+    let raised: Vec<&Value> = v["runtime_events"].as_array().into_iter().flatten().filter(|e| e["kind"] == "raised").collect();
+    if !raised.is_empty() {
+        let jpg = live::jpeg(&frame, 85);
+        for e in raised {
+            let subject = e["subject"].as_str().unwrap_or("");
+            let track = v["tracks"].as_array().into_iter().flatten().find(|o| o["id"] == subject);
+            let extra = json!({"box": track.map(|o| o["box"].clone()), "deck_m": track.map(|o| o["deck_m"].clone()),
+                               "guard": guard["status"], "analytics": guard["mode"]});
+            let armed = !app.shadow.contains(e["rule"].as_str().unwrap_or(""));
+            let (incident, sha) = app.evidence.incident(camera, e, extra, &jpg, armed);
+            app.live.alert(
+                json!({"t": app.live.started.elapsed().as_secs_f64(), "rule": e["rule"], "camera": camera, "track": subject,
+                "kind": e["kind"], "alert": e["alert"], "armed": armed, "incident": incident, "snapshot_sha256": sha,
+                "severity": e["severity"], "proof": e["proof"]}),
+            );
+        }
+    }
+    Ok(v)
 }
 
-async fn chat(State(e): State<Shared>, Json(body): Json<Value>) -> Response {
+type AppRef = Arc<App>;
+
+async fn chat(axum::Extension(app): axum::Extension<AppRef>, Json(body): Json<Value>) -> Response {
     if body["stream"].as_bool() == Some(true) {
         return err(StatusCode::BAD_REQUEST, "stream=true is not supported: each frame is one completion");
     }
@@ -143,11 +270,9 @@ async fn chat(State(e): State<Shared>, Json(body): Json<Value>) -> Response {
     let camera = body["camera"].as_str().unwrap_or("CAM-SYN").to_string();
     let t = body["t"].as_f64().unwrap_or_else(now);
     let model = body["model"].as_str().map(str::to_string);
-    let e2 = e.clone();
     let out = tokio::task::spawn_blocking(move || {
-        let mut g = e2.lock().unwrap();
-        let id = g.model_id.clone();
-        g.analyse(rgb, &camera, t).map(|v| (v, id))
+        let id = app.engine.lock().unwrap().model_id.clone();
+        process(&app, &rgb, &camera, t).map(|v| (v, id))
     })
     .await;
     match out {
@@ -165,26 +290,158 @@ async fn chat(State(e): State<Shared>, Json(body): Json<Value>) -> Response {
     }
 }
 
-async fn cameras(axum::Extension(st): axum::Extension<Status>) -> Json<Value> {
+async fn models(axum::Extension(app): axum::Extension<AppRef>) -> Json<Value> {
+    let id = app.engine.lock().unwrap().model_id.clone();
+    Json(json!({"object": "list", "data": [{"id": id, "object": "model", "owned_by": "innoura"}]}))
+}
+
+async fn cameras(axum::Extension(app): axum::Extension<AppRef>) -> Json<Value> {
     Json(
-        json!({"object": "list", "data": st.lock().unwrap().iter().map(|(k, v)| json!({"camera": k, "status": v})).collect::<Vec<_>>()}),
+        json!({"object": "list", "data": app.status.lock().unwrap().iter().map(|(k, v)| json!({"camera": k, "status": v})).collect::<Vec<_>>()}),
     )
 }
 
-fn router(eng: Shared, status: Status) -> Router {
+fn html(s: String) -> Response {
+    ([(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")], s).into_response()
+}
+
+fn asset(ct: &'static str, body: &'static str) -> Response {
+    ([(axum::http::header::CONTENT_TYPE, ct), (axum::http::header::CACHE_CONTROL, "no-cache")], body).into_response()
+}
+
+async fn live_events(
+    axum::Extension(app): axum::Extension<AppRef>,
+) -> axum::response::sse::Sse<impl futures_util::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>> {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use futures_util::StreamExt;
+    let hello = Event::default().event("hello").data(app.live.snapshot().to_string());
+    let rx = tokio_stream::wrappers::BroadcastStream::new(app.live.tx.subscribe());
+    let rest = rx.filter_map(|m| async move { m.ok().map(|(ev, data)| Ok(Event::default().event(ev).data(data))) });
+    Sse::new(futures_util::stream::once(async move { Ok(hello) }).chain(rest)).keep_alive(KeepAlive::default())
+}
+
+async fn live_jpeg(
+    axum::Extension(app): axum::Extension<AppRef>,
+    axum::extract::Path(cam): axum::extract::Path<String>,
+) -> Response {
+    let j = app.live.cams.read().unwrap().get(&cam).and_then(|c| c.jpeg.clone());
+    match j {
+        Some(j) => {
+            ([(axum::http::header::CONTENT_TYPE, "image/jpeg"), (axum::http::header::CACHE_CONTROL, "no-store")], (*j).clone())
+                .into_response()
+        }
+        None => (StatusCode::NOT_FOUND, "no frame yet").into_response(),
+    }
+}
+
+async fn evidence_jpeg(
+    axum::Extension(app): axum::Extension<AppRef>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    match app.evidence.snapshot_path(&id).and_then(|p| std::fs::read(p).ok()) {
+        Some(b) => ([(axum::http::header::CONTENT_TYPE, "image/jpeg")], b).into_response(),
+        None => (StatusCode::NOT_FOUND, "no such incident").into_response(),
+    }
+}
+
+async fn signals(axum::Extension(app): axum::Extension<AppRef>, Json(s): Json<Signals>) -> Json<Value> {
+    app.engine.lock().unwrap().set_signals(s.names());
+    app.live.set_signals(s.clone());
+    Json(json!({"ok": true, "signals": s}))
+}
+
+async fn reference(
+    axum::Extension(app): axum::Extension<AppRef>,
+    axum::extract::Path(cam): axum::extract::Path<String>,
+) -> Response {
+    let ok = app.engine.lock().unwrap().camera.reset_reference(&cam);
+    if ok {
+        app.evidence.camera_event(&cam, "reference-reset", json!({"t": now()}));
+        axum::response::Redirect::to("/live").into_response()
+    } else {
+        err(StatusCode::NOT_FOUND, format!("camera {cam:?} has no guard reference (guard off, or no frames yet)"))
+    }
+}
+
+async fn twin_get(axum::Extension(app): axum::Extension<AppRef>) -> Json<Value> {
+    let s = app.site.lock().unwrap();
+    Json(
+        json!({"twin": s.twin, "applied_at": s.twin_applied_at, "source": s.twin_path.as_ref().map(|p| p.display().to_string())}),
+    )
+}
+
+async fn twin_post(axum::Extension(app): axum::Extension<AppRef>, Json(v): Json<Value>) -> Json<Value> {
+    Json(apply_twin(&app, v, true).unwrap_or_else(|e| json!({"ok": false, "error": e})))
+}
+
+/// Apply a Rig Twin: deck models and deck zones for every camera linked to a twin camera.
+pub(crate) fn apply_twin(app: &App, v: Value, save: bool) -> Result<Value, String> {
+    let (links, nouns) = {
+        let s = app.site.lock().unwrap();
+        (s.cameras.iter().filter_map(|c| Some((c.name.clone(), c.twin_camera.clone()?))).collect::<Vec<_>>(), s.nouns.clone())
+    };
+    let a = twin::apply(&v, &links, &nouns)?;
+    {
+        let mut e = app.engine.lock().unwrap();
+        for (name, site) in &a.sites {
+            e.camera.set_site(name, site.clone());
+        }
+    }
+    for (name, cal) in &a.calibrations {
+        app.evidence.camera_event(name, "calibration-set", cal.clone());
+    }
+    let mut s = app.site.lock().unwrap();
+    for c in s.cameras.iter_mut() {
+        if let Some((_, site)) = a.sites.iter().find(|(n, _)| n == &c.name) {
+            c.calibrated = true;
+            c.zones = site.zones.len();
+        }
+    }
+    if save {
+        if let Some(p) = &s.twin_path {
+            if let Some(d) = p.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            std::fs::write(p, serde_json::to_string_pretty(&v).unwrap()).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+    }
+    s.twin = Some(v);
+    s.twin_applied_at = Some(format!("applied at unix time {:.0}", now()));
+    Ok(
+        json!({"ok": true, "cameras": a.cameras, "zones": a.zones, "rules_on": a.rules_on, "evidence_events": a.calibrations.len()}),
+    )
+}
+
+fn router(app: AppRef) -> Router {
+    use axum::extract::Extension as X;
     Router::new()
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
         .route("/v1/cameras", get(cameras))
-        .layer(axum::Extension(status))
-        .with_state(eng)
+        .route("/", get(|X(a): X<AppRef>| async move { html(console::overview(&a)) }))
+        .route("/live", get(|X(a): X<AppRef>| async move { html(console::live(&a)) }))
+        .route("/rules", get(|X(a): X<AppRef>| async move { html(console::rules(&a)) }))
+        .route("/twin", get(|X(a): X<AppRef>| async move { html(console::twin(&a)) }))
+        .route("/settings", get(|X(a): X<AppRef>| async move { html(console::settings(&a)) }))
+        .route("/app.css", get(|| async { asset("text/css", include_str!("../static/app.css")) }))
+        .route("/live.js", get(|| async { asset("text/javascript", include_str!("../static/live.js")) }))
+        .route("/twin/index.html", get(|| async { asset("text/html; charset=utf-8", include_str!("../static/twin/index.html")) }))
+        .route("/api/live", get(|X(a): X<AppRef>| async move { Json(a.live.snapshot()) }))
+        .route("/api/live/events", get(live_events))
+        .route("/api/live/{cam}/frame.jpg", get(live_jpeg))
+        .route("/api/evidence/{id}/snapshot.jpg", get(evidence_jpeg))
+        .route("/api/signals", post(signals))
+        .route("/api/cameras/{cam}/reference", post(reference))
+        .route("/api/twin", get(twin_get).post(twin_post))
+        .layer(axum::extract::DefaultBodyLimit::max(32 << 20))
+        .layer(axum::Extension(app))
 }
 
 fn serve(app: Router, addr: &str) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
     rt.block_on(async {
         let l = tokio::net::TcpListener::bind(addr).await.map_err(|e| format!("{addr}: {e}"))?;
-        eprintln!("vg360-server on http://{addr}  (GET /v1/models, POST /v1/chat/completions, GET /v1/cameras)");
+        eprintln!("vg360-server on http://{addr}  (console /, /live, /rules, /twin, /settings; API /v1/chat/completions, /v1/models, /v1/cameras)");
         axum::serve(l, app)
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;
@@ -219,26 +476,80 @@ fn load_bundle(dir: &std::path::Path, threads: Option<usize>) -> Result<Engine, 
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "usage: vg360-server serve --bundle DIR [--addr 0.0.0.0:8000] [--threads N]\n       vg360-server frame --bundle DIR IMAGE [--camera ID] [--t SECONDS]\n       vg360-server run --config site.toml   (built with the `cameras` feature)";
+    let usage = "usage: vg360-server serve --bundle DIR [--addr 0.0.0.0:8000] [--threads N] [--state DIR]\n       vg360-server frame --bundle DIR IMAGE [--camera ID] [--t SECONDS]\n       vg360-server run --config site.toml   (built with the `cameras` feature)";
     let run = || -> Result<(), String> {
         match args.get(1).map(String::as_str) {
             Some("serve") => {
-                let eng = Arc::new(Mutex::new(load(&args)?));
+                let e = load(&args)?;
+                let state = std::path::PathBuf::from(arg(&args, "--state").unwrap_or_else(|| "state".into()));
+                let ev = Evidence::new(state.join("evidence"), vg360_evidence::Vesdb::from_env());
+                let site = SiteInfo {
+                    name: "VG360".into(),
+                    cameras: vec![],
+                    twin: None,
+                    twin_applied_at: None,
+                    twin_path: None,
+                    nouns: twin::default_nouns(),
+                    guard: false,
+                    guard_text: "off: frames are pushed over the API (run --config site.toml for cameras with the guard)".into(),
+                };
+                let app = App::new(e, ev, site, vec![]);
                 let addr = arg(&args, "--addr").unwrap_or_else(|| "0.0.0.0:8000".into());
-                serve(router(eng, Status::default()), &addr)
+                serve(router(app), &addr)
             }
             #[cfg(feature = "cameras")]
             Some("run") => {
                 let path = arg(&args, "--config").ok_or("run needs --config site.toml")?;
                 let (cfg, cams, sites) = site::load(std::path::Path::new(&path))?;
                 let mut e = load_bundle(&cfg.bundle, cfg.threads)?;
-                for (name, s) in sites {
+                let gcfg = site::guard_cfg(&cfg);
+                let guard_text = match &gcfg {
+                    Some(g) => format!("on: measured every {} frames against a reference of {} frames (kept in {}); compensates up to {:.0}% shift, {:.1} deg, {:.0}% zoom with at least {} matched points; larger moves, blocked or lost views pause analytics",
+                        g.every, g.ref_frames, cfg.state_dir.as_ref().unwrap().join("reference").display(), g.limits.max_shift * 100.0, g.limits.max_rot_deg, g.limits.max_scale * 100.0, g.limits.min_inliers),
+                    None => "off ([guard] enabled = false)".into(),
+                };
+                if let Some(g) = gcfg.clone() {
+                    e.camera.enable_guard(g);
+                }
+                let mut infos = vec![];
+                for (c, (name, s)) in cfg.cameras.iter().zip(sites) {
+                    infos.push(CamInfo {
+                        name: name.clone(),
+                        source: tamserve_boxes::config::host(c.url.as_deref().or(c.onvif.as_deref()).unwrap_or("")),
+                        twin_camera: c.twin_camera.clone(),
+                        calibrated: false,
+                        zones: s.zones.len(),
+                        px_per_metre: c.px_per_metre,
+                    });
                     e.camera.set_site(&name, s);
                 }
-                let eng = Arc::new(Mutex::new(e));
-                let status = Status::default();
-                let _cams = site::run(&cfg, cams, eng.clone(), status.clone())?;
-                serve(router(eng, status), &cfg.http.addr)
+                let state = cfg.state_dir.clone().unwrap();
+                let ev = Evidence::new(state.join("evidence"), site::vesdb(&cfg)?);
+                let mut nouns = twin::default_nouns();
+                nouns.extend(cfg.twin_zone_nouns.clone());
+                let info = SiteInfo {
+                    name: cfg.name.clone(),
+                    cameras: infos,
+                    twin: None,
+                    twin_applied_at: None,
+                    twin_path: Some(state.join("twin.json")),
+                    nouns,
+                    guard: gcfg.is_some(),
+                    guard_text,
+                };
+                let app = App::new(e, ev, info, cfg.alerts.shadow.clone());
+                // the twin applied in the console last time, else the one named in site.toml
+                let saved = state.join("twin.json");
+                let twin_file = if saved.exists() { Some(saved) } else { cfg.twin.clone() };
+                if let Some(p) = twin_file {
+                    let v: Value =
+                        serde_json::from_str(&std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?)
+                            .map_err(|e| format!("{}: {e}", p.display()))?;
+                    let r = apply_twin(&app, v, false).map_err(|e| format!("{}: {e}", p.display()))?;
+                    eprintln!("Rig Twin {}: {r}", p.display());
+                }
+                let _cams = site::run(&cfg, cams, app.clone())?;
+                serve(router(app), &cfg.http.addr)
             }
             Some("frame") => {
                 let mut eng = load(&args)?;
@@ -256,7 +567,7 @@ fn main() {
                 let img = image::open(path).map_err(|e| format!("{path}: {e}"))?.to_rgb8();
                 let rgb = Rgb { w: img.width() as usize, h: img.height() as usize, data: img.into_raw() };
                 let t = arg(&args, "--t").map(|s| s.parse::<f64>().unwrap_or(0.0)).unwrap_or(0.0);
-                let v = eng.analyse(rgb, &arg(&args, "--camera").unwrap_or_else(|| "CAM-SYN".into()), t)?;
+                let (v, _) = eng.analyse(&rgb, &arg(&args, "--camera").unwrap_or_else(|| "CAM-SYN".into()), t)?;
                 println!("{}", serde_json::to_string_pretty(&v).unwrap());
                 Ok(())
             }

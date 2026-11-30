@@ -38,7 +38,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tamserve_boxes::camera::{self, Bell, Opening, Source};
 use tamserve_boxes::config::{Camera, DecodeSection, OnvifCamera, OnvifSection};
@@ -46,6 +46,9 @@ use vg360_engine::vg360_core::bundle::{zones, ZoneSpec};
 use vg360_engine::vg360_core::imageops::Rgb;
 use vg360_engine::CameraSite;
 
+fn site_name() -> String {
+    "VG360 site".into()
+}
 fn five() -> f64 {
     5.0
 }
@@ -65,10 +68,55 @@ impl Default for Http {
     }
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Alerts {
-    pub jsonl: PathBuf,
+    pub jsonl: Option<PathBuf>,
+    /// rules whose alerts are recorded but not sounded (`armed: false`)
+    #[serde(default)]
+    pub shadow: Vec<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// `[guard]`: the camera guard (moved / blocked / lost views, shift compensation).
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct GuardSection {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    pub every: Option<u64>,
+    pub ref_frames: Option<usize>,
+    pub max_shift: Option<f64>,
+    pub max_rot_deg: Option<f64>,
+    pub max_scale: Option<f64>,
+    pub min_inliers: Option<i32>,
+}
+impl Default for GuardSection {
+    fn default() -> Self {
+        GuardSection {
+            enabled: true,
+            every: None,
+            ref_frames: None,
+            max_shift: None,
+            max_rot_deg: None,
+            max_scale: None,
+            min_inliers: None,
+        }
+    }
+}
+
+/// `[evidence]`: vesdb (dhaneshkk/test1_vesdb). Tokens come from environment variables, never the file.
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceSection {
+    pub url: String,
+    pub rig: Option<String>,
+    pub write_token_env: Option<String>,
+    pub audit_token_env: Option<String>,
+    pub spool: Option<PathBuf>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -84,6 +132,8 @@ pub struct CameraCfg {
     pub password_file: Option<PathBuf>,
     pub password_env: Option<String>,
     pub px_per_metre: Option<f64>,
+    /// this camera's id in the Rig Twin: its deck model and deck zones come from the applied twin
+    pub twin_camera: Option<String>,
     #[serde(default, rename = "zone")]
     pub zones: Vec<ZoneSpec>,
     /// tamserve-boxes' motion mask (shares of width and height) — kept for its light meter
@@ -94,7 +144,19 @@ pub struct CameraCfg {
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct SiteCfg {
+    #[serde(default = "site_name")]
+    pub name: String,
     pub bundle: PathBuf,
+    /// guard references, evidence snapshots, the applied twin (default "state" next to this file)
+    pub state_dir: Option<PathBuf>,
+    /// a Rig Twin export (`vg360_twin: 1`) applied at start (a twin applied in the console takes precedence)
+    pub twin: Option<PathBuf>,
+    /// twin zone rule -> zone noun (default red -> restricted-area, height -> height-zone, lift -> drop-zone)
+    #[serde(default)]
+    pub twin_zone_nouns: BTreeMap<String, String>,
+    #[serde(default)]
+    pub guard: GuardSection,
+    pub evidence: Option<EvidenceSection>,
     pub threads: Option<usize>,
     #[serde(default = "five")]
     pub fps: f64,
@@ -104,7 +166,8 @@ pub struct SiteCfg {
     pub decode: DecodeSection,
     #[serde(default)]
     pub onvif: OnvifSection,
-    pub alerts: Option<Alerts>,
+    #[serde(default)]
+    pub alerts: Alerts,
     #[serde(default, rename = "camera")]
     pub cameras: Vec<CameraCfg>,
 }
@@ -128,8 +191,11 @@ pub fn load(path: &Path) -> Result<(SiteCfg, Vec<Camera>, Vec<(String, CameraSit
     let base = path.parent().unwrap_or(Path::new("."));
     let rel = |p: &Path| if p.is_relative() { base.join(p) } else { p.to_path_buf() };
     cfg.bundle = rel(&cfg.bundle);
-    if let Some(a) = &mut cfg.alerts {
-        a.jsonl = rel(&a.jsonl);
+    cfg.alerts.jsonl = cfg.alerts.jsonl.as_ref().map(|p| rel(p));
+    cfg.state_dir = Some(rel(cfg.state_dir.as_deref().unwrap_or(Path::new("state"))));
+    cfg.twin = cfg.twin.as_ref().map(|p| rel(p));
+    if let Some(e) = &mut cfg.evidence {
+        e.spool = e.spool.as_ref().map(|p| rel(p));
     }
     if !(cfg.fps.is_finite() && cfg.fps > 0.0) {
         return Err("fps must be more than 0".into());
@@ -200,7 +266,10 @@ pub fn load(path: &Path) -> Result<(SiteCfg, Vec<Camera>, Vec<(String, CameraSit
             safety: None,
             iogp: None,
         });
-        sites.push((c.name.clone(), CameraSite { zones: z, px_per_metre: c.px_per_metre }));
+        if c.twin_camera.is_some() && !c.zones.is_empty() {
+            return Err(err("give `twin_camera` (deck zones from the twin) or `[[camera.zone]]` (image zones), not both"));
+        }
+        sites.push((c.name.clone(), CameraSite { zones: z, px_per_metre: c.px_per_metre, camera: None }));
     }
     if inline {
         owner_only(path)?;
@@ -216,16 +285,43 @@ pub fn load(path: &Path) -> Result<(SiteCfg, Vec<Camera>, Vec<(String, CameraSit
     Ok((cfg, cams, sites))
 }
 
-pub type Status = Arc<Mutex<BTreeMap<String, Value>>>;
+/// The guard configuration from `[guard]`.
+pub fn guard_cfg(cfg: &SiteCfg) -> Option<vg360_engine::GuardCfg> {
+    let g = &cfg.guard;
+    if !g.enabled {
+        return None;
+    }
+    let d = vg360_engine::GuardCfg::default();
+    let l = d.limits;
+    Some(vg360_engine::GuardCfg {
+        every: g.every.unwrap_or(d.every),
+        ref_frames: g.ref_frames.unwrap_or(d.ref_frames),
+        limits: vg360_engine::CompLimits {
+            max_shift: g.max_shift.unwrap_or(l.max_shift),
+            max_rot_deg: g.max_rot_deg.unwrap_or(l.max_rot_deg),
+            max_scale: g.max_scale.unwrap_or(l.max_scale),
+            min_inliers: g.min_inliers.unwrap_or(l.min_inliers),
+        },
+        state_dir: cfg.state_dir.clone(),
+    })
+}
+
+/// vesdb from `[evidence]` (tokens from the named environment variables), else from the environment.
+pub fn vesdb(cfg: &SiteCfg) -> Result<Option<vg360_evidence::Vesdb>, String> {
+    match &cfg.evidence {
+        None => Ok(vg360_evidence::Vesdb::from_env()),
+        Some(e) => {
+            let wv = e.write_token_env.clone().unwrap_or_else(|| "VG360_VESDB_WRITE_TOKEN".into());
+            let w = std::env::var(&wv).map_err(|_| format!("[evidence]: ${wv} (vesdb write token) is not set"))?;
+            let a = std::env::var(e.audit_token_env.clone().unwrap_or_else(|| "VG360_VESDB_AUDIT_TOKEN".into())).ok();
+            Ok(Some(vg360_evidence::Vesdb::new(&e.url, e.rig.as_deref().unwrap_or(&cfg.name), &w, a.as_deref(), e.spool.clone())))
+        }
+    }
+}
 
 /// Read every camera and run each one's newest frame through the engine, `fps` times a second, until
 /// the process ends. Runs on its own thread; the HTTP API shares the engine through its lock.
-pub fn run(
-    cfg: &SiteCfg,
-    cams: Vec<Camera>,
-    engine: crate::Shared,
-    status: Status,
-) -> Result<std::thread::JoinHandle<()>, String> {
+pub fn run(cfg: &SiteCfg, cams: Vec<Camera>, app: crate::AppRef) -> Result<std::thread::JoinHandle<()>, String> {
     camera::init(cfg.decode.decoder).map_err(|e| e.to_string())?;
     let bell = Arc::new(Bell::default());
     let opening = Opening::from(&cfg.decode);
@@ -233,22 +329,17 @@ pub fn run(
         .into_iter()
         .map(|c| {
             let label = c.label();
+            app.live.register(&c.name, &tamserve_boxes::config::host(&c.url));
             Source::open(c, &opening, bell.clone()).map_err(|e| format!("{label}: {e}"))
         })
         .collect::<Result<_, _>>()?;
     let period = Duration::from_secs_f64(1.0 / cfg.fps);
-    let mut jsonl = match &cfg.alerts {
-        Some(a) => {
-            if let Some(d) = a.jsonl.parent() {
+    let mut jsonl = match &cfg.alerts.jsonl {
+        Some(p) => {
+            if let Some(d) = p.parent() {
                 std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
             }
-            Some(
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&a.jsonl)
-                    .map_err(|e| format!("{}: {e}", a.jsonl.display()))?,
-            )
+            Some(std::fs::OpenOptions::new().create(true).append(true).open(p).map_err(|e| format!("{}: {e}", p.display()))?)
         }
         None => None,
     };
@@ -269,7 +360,7 @@ pub fn run(
                     let due = last[i].is_none_or(|t| t.elapsed() >= period);
                     let frame = if due { s.take() } else { None };
                     let Some(f) = frame else {
-                        status
+                        app.status
                             .lock()
                             .unwrap()
                             .entry(name)
@@ -287,8 +378,7 @@ pub fn run(
                         continue;
                     };
                     let t = crate::now();
-                    let out = engine.lock().unwrap().analyse(Rgb { w: f.width, h: f.height, data: rgb }, &name, t);
-                    let entry = match out {
+                    let entry = match crate::process(&app, &Rgb { w: f.width, h: f.height, data: rgb }, &name, t) {
                         Ok(v) => {
                             let r = recent.entry(name.clone()).or_default();
                             for e in v["runtime_events"].as_array().into_iter().flatten() {
@@ -304,16 +394,17 @@ pub fn run(
                             }
                             json!({"health": health, "t": t, "width": f.width, "height": f.height,
                                    "tracks": v["tracks"].as_array().map(|a| a.len()), "alerts": v["alerts"], "held": v["held"],
-                                   "recent_events": r, "timing_ms": v["timing"]})
+                                   "guard": v["guard"], "recent_events": r, "timing_ms": v["timing"]})
                         }
                         Err(e) => {
+                            app.live.set_error(&name, &e);
                             if warned.insert(format!("{name}:{e}")) {
                                 eprintln!("{}: {e}", s.camera.label());
                             }
                             json!({"health": health, "error": e})
                         }
                     };
-                    status.lock().unwrap().insert(name, entry);
+                    app.status.lock().unwrap().insert(name, entry);
                 }
             }
         })
