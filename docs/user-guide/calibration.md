@@ -1,0 +1,172 @@
+# Camera calibration
+
+Rules that use the deck need every camera calibrated. That covers distances ("within 4 m of a forklift",
+"within 1 m of an edge"), drop zones under a crane and falls. `vg360-calib` is the Rust port of the
+rig-calibration notebook (`notebooks/vg360_rig_calibration.ipynb`). It calibrates the cameras from a few
+snapshots, AprilTags and the GA drawing. The console then puts each calibration through a lifecycle: an
+engineer must confirm it before it is trusted, and it becomes invalid when the camera moves.
+
+- [What you need](#what-you-need)
+- [Run the calibration](#run-the-calibration)
+- [What comes out](#what-comes-out)
+- [Use it on the site](#use-it-on-the-site)
+- [Confirm in the console](#confirm-in-the-console)
+- [The calibration guard](#the-calibration-guard)
+- [What is and is not ported](#what-is-and-is-not-ported)
+
+## What you need
+
+- **Snapshots**: about 9 gray or colour frames per camera, a few seconds apart, in one folder per camera.
+  The folder is named after the camera's `camera_id` in the GA JSON. People and vehicles drop out of the
+  temporal median.
+- **AprilTags** (family tag36h11, matte rigid print) of known edge length:
+  - size each tag so it is **≥ 30 px across** in the image, for example about 0.45 m at 10 m or 0.75 m at
+    20 m for an 880 px lens;
+  - at least one tag must lie **flat** on the deck, because it defines the deck plane and the plan origin;
+  - cameras that overlap should share **≥ 2** tags;
+  - upright tags on handrails or equipment faces also link the cameras.
+- **The GA JSON** (`vg360.ga-deck/v1`): deck outline, deck lines, equipment footprints with heights,
+  camera mast marks (`camera_mounts[].mast_du`, image size), and the `apriltags` list (`id`, `size_m`,
+  `mount: flat | upright`). Units are the drawing's own: the scale comes from the tags. The notebook
+  writes an example (`ga_deck_input.json`), and `python tools/calib_synthetic.py DIR` writes one with
+  synthetic frames.
+
+## Run the calibration
+
+```bash
+vg360-calib calibrate --ga ga_deck.json --frames snapshots/ --out calib/
+```
+
+```
+[CAM-01] PROPOSED · f 879.8 px · 3 tags, corner RMS 0.085 px · GA line match 0.681 · coverage 310.2 m²
+[CAM-02] PROPOSED · f 1040.5 px · 4 tags, corner RMS 0.195 px · GA line match 0.737 · coverage 291.8 m²
+[CAM-03] PROPOSED · f 757.3 px · 7 tags, corner RMS 0.633 px · GA line match 0.821 · coverage 263.0 m²
+deck: walkable 756.3 m², covered 61.7 %, 5 blind spot(s); 6.4 s -> calib/
+```
+
+Per camera, the run goes through these steps:
+
+1. **Temporal median** of the snapshots.
+2. **Line segments** with LSD, using OpenCV's defaults, and duplicates merged.
+3. **Vanishing points** by sequential RANSAC. They give the focal length (Lean `focal_from_orthogonal_vps`),
+   the world-up direction, and the deck-axis directions.
+4. **AprilTag detection**, in several passes at 2× and native resolution.
+
+For the whole site:
+
+5. **Hold out** about 25 % of the flat tags as checkpoints.
+6. **Chain** single-tag poses (IPPE) from the reference tag.
+7. **Joint bundle adjustment** of all camera poses, focal lengths and tag poses: soft-L1 Levenberg–Marquardt
+   with the vanishing-point priors.
+8. **Align the GA drawing**: scale, rotation and translation for the whole site, fitted by orientation-aware
+   chamfer of the projected GA lines in every camera, with occlusion by equipment.
+9. **Refine each camera** on the GA lines. The refinement is kept only if the camera still agrees with its
+   tags.
+10. **Coverage**: deck cells where a standing person is at least 48 px tall and not hidden behind equipment,
+    then blind spots and overlaps.
+
+A camera is **NEEDS_REVIEW** in any of these cases: fewer than 2 tags in the fit, tag-corner RMS above
+1 px, a checkpoint tag's edge off by more than 2 %, or two cameras placing a checkpoint more than 10 cm
+apart.
+
+On the notebook's synthetic deck (36 × 24 m, three cameras, known poses), the deck error of every camera is
+below the notebook's success threshold of 25 cm at the 90th percentile. In the run above it was 3–8 cm at
+the median and 7–23 cm at p90. The GA scale was recovered to within 0.2 %.
+
+## What comes out
+
+| file | what |
+|---|---|
+| `twin_cameras.json` | `vg360.twin-cameras/v1`: per camera its intrinsics, extrinsics, the plan↔image homographies, quality (tags, RMS, checkpoints, GA match, review reasons), coverage (FOV polygon, range, overlaps) and a guard reference; site coverage (walkable area, covered shares, blind spots) |
+| `overlay_<camera>.png` | the camera's background: detected lines in **red**, the GA drawing projected through the calibration in **green** |
+| `reference_<camera>.png` | the background the tamper monitor compares live frames against |
+| `deck_coverage.svg` | the deck plan: each camera's coverage, equipment, blind spots (hatched) |
+| `report.json` | reference tag, held-out tags, checkpoints, GA scale and alignment, tag poses |
+
+![Overlay of a calibrated camera](img/10-calibration-overlay.jpg)
+
+*Green GA lines on the red detected lines: the calibration fits.*
+
+![Deck coverage](img/11-deck-coverage.png)
+
+## Use it on the site
+
+```toml
+[calibration]
+dir = "calib"                          # vg360-calib's output
+tamper_model = "calib/tamper_model.json"   # optional: the notebook's SAM-trained tamper classifier
+every_s = 1.0                          # tamper check interval per camera
+tol_m = 0.10                           # deck shift that invalidates a calibration
+
+[[camera]]
+name = "RIG7-CAM01"
+url = "rtsp://…"
+calibration = "CAM-01"                 # this camera's id in twin_cameras.json
+twin_camera = "C1"                     # optional: deck zones from the Rig Twin (same plan frame as the GA)
+```
+
+The calibrated camera model replaces the Rig Twin's for deck grounding and the fall model. Zones still
+come from the Rig Twin, which must use the GA drawing's plan frame.
+
+## Confirm in the console
+
+**Calibration** (in the console's top bar) lists every calibrated camera: its overlay, focal length,
+position, tags and RMS, GA match, checkpoints, coverage, who proposed and who confirmed it, and the latest
+tamper check. Under them is the deck coverage plan.
+
+![Calibration page](img/12-calibration-page.jpg)
+
+The lifecycle follows the Lean model in `proofs/Calibration.lean`:
+
+- A new `twin_cameras.json` is **proposed** automatically (by `vg360-calib`). Its geometric alerts, from
+  rules with a zone or a distance, are recorded but **not sounded** until an engineer confirms it.
+- An **engineer** opens the overlay, checks that the green GA lines lie on the deck's real lines, and presses
+  **Confirm calibration**. The confirmer cannot be the person who proposed it (four eyes). The
+  confirmation, with the SHA-256 of the record and of the overlay, goes to the evidence log.
+- If the camera moves (see below), the calibration becomes **INVALID**: its geometric alerts are suppressed
+  again (Lean `no_zone_alert_when_invalid`), and a pending proposal is voided
+  (`invalid_observation_voids_proposal`). Only a new proposal followed by a confirmation clears it
+  (`only_confirm_clears_invalid`). Re-run `vg360-calib` (or put the camera back), then press
+  **Propose again** and have another engineer confirm.
+- Cameras with **NEEDS REVIEW** cannot be proposed: re-run the calibration with more or bigger tags.
+
+## The calibration guard
+
+Every `every_s`, each calibrated camera's frame is compared with its reference:
+
+1. A **5-class tamper classifier** (OK, SHIFTED, OCCLUDED, DEFOCUSED, VIEW_LOST) runs on 7 features:
+   matched and inlier points, inlier ratio, corner displacement, sharpness ratio, flat-area change and
+   brightness change. Without `tamper_model` it uses the notebook's rule baseline.
+2. For OK or SHIFTED, the **metric test** decides. The measured homography is read as a camera rotation, and
+   its effect on the deck mapping is measured: a 90th-percentile shift above `tol_m` means SHIFTED (zone
+   rules invalid); a small pixel shift is SHIFTED_MINOR (logged only).
+3. A **k-consecutive debounce** (Lean `count`: bursts shorter than k never alarm, k sustained checks always
+   do) turns the class into an observation for the lifecycle. SHIFTED and VIEW_LOST give INVALID;
+   OCCLUDED and DEFOCUSED give DEGRADED (alerts continue, flagged).
+
+State changes are written to the evidence log (`calibration-guard-state-changed`).
+
+![A knocked camera](img/13-calibration-invalid.jpg)
+
+*A camera knocked by 0.8°: the measured rotation (0.81°) moves its deck mapping by 0.51 m at the 90th
+percentile, more than `tol_m`. After 3 consecutive checks the calibration is INVALID, and a confirmation is
+refused until a new calibration is proposed.*
+
+> **Tamper classifier MCC.** The notebook trains its classifier with SAM and scores it by MCC on ORB
+> features. The Rust runtime computes the same 7 features, but the point matcher is the camera guard's
+> pure-Rust one, so the geometric features are on the same scale without being identical. Re-score the
+> MCC on footage from your site before relying on the classifier's DEGRADED classes. The INVALID path
+> (deck shift from the measured rotation) does not depend on it.
+
+## What is and is not ported
+
+| in Rust (`vg360-calib`) | still notebook-only |
+|---|---|
+| temporal median, LSD, vanishing points, focal / up / deck axes | LINEA / LINEAE neural line detector (Rust uses LSD) |
+| AprilTag detection (pure-Rust tag36h11), IPPE, chained initialisation, joint bundle adjustment, held-out checkpoints, quality gate | GA drawing vectoriser (PDF / scan → GA JSON) |
+| GA alignment to the tags, per-camera GA refinement | floor plan from the CCTV alone (orthomosaic, plane sweep, equipment heights) |
+| coverage, blind spots, overlaps, FOV polygons, twin camera records, overlays, deck SVG | as-built point-cloud / photo comparison, tape-survey mode, Monte-Carlo validation |
+| calibration lifecycle (Lean model), tamper features + classifier, metric deck shift, debounce | training the tamper classifier (SAM) and its MCC report |
+
+Without camera mast marks in the GA JSON, the plan frame is the reference tag's, turned to the deck axes,
+and the deck is taken as the box around the cameras' ground footprints.

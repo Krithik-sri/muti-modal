@@ -1,0 +1,92 @@
+# API guide
+
+`vg360-server` exposes the cascade as an **OpenAI-compatible** chat-completions endpoint: you send a frame
+as an `image_url`, and the assistant message's content is the analysis as a JSON string. Any OpenAI client
+library works.
+
+## Access
+
+Every request needs a credential:
+
+- **API key** (machines): `Authorization: Bearer vg360_…`. An administrator creates it with
+  `vg360-server user key --users users.json --name <client>`; it is shown once.
+- **Session cookie** (browser): a signed-in operator may push frames; a viewer may only read.
+
+| endpoint | method | needs |
+|---|---|---|
+| `/v1/chat/completions` | POST | API key, or operator and above |
+| `/v1/models`, `/v1/cameras` | GET | API key, or viewer and above |
+| `/api/live`, `/api/live/events`, `/api/live/<camera>/frame.jpg`, `/api/evidence/<incident>/snapshot.jpg` | GET | viewer and above (session) |
+| `/api/signals`, `/api/cameras/<camera>/reference` | POST | operator and above (session) |
+| `/api/twin` | GET / POST | viewer / engineer (session) |
+
+Without a credential the API answers `401`, and with too low a role `403`, in OpenAI's error format:
+`{"error": {"message": "...", "type": "authentication_error" | "permission_error"}}`.
+
+## Send a frame
+
+```bash
+curl -s --cacert state/tls/cert.pem https://rig7-vg360.local:8443/v1/chat/completions \
+  -H "Authorization: Bearer $VG360_KEY" -H 'Content-Type: application/json' -d @- <<EOF
+{"model": "vg360", "camera": "RIG7-CAM09", "t": 12.4,
+ "messages": [{"role": "user", "content": [
+   {"type": "text", "text": "Check IOGP rules"},
+   {"type": "image_url", "image_url": {"url": "data:image/png;base64,$(base64 -w0 frame.png)"}}]}]}
+EOF
+```
+
+```python
+import base64, json
+from openai import OpenAI
+
+client = OpenAI(base_url="https://rig7-vg360.local:8443/v1", api_key=VG360_KEY)   # httpx verify= your cert
+png = base64.b64encode(open("frame.png", "rb").read()).decode()
+r = client.chat.completions.create(
+    model="vg360",
+    messages=[{"role": "user", "content": [
+        {"type": "text", "text": "Check IOGP rules"},
+        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png}"}}]}],
+    extra_body={"camera": "RIG7-CAM09", "t": 12.4})
+result = json.loads(r.choices[0].message.content)
+for e in result["runtime_events"]:
+    print(e["kind"], e["rule"], e["subject"], e["proof"])
+```
+
+- `camera` (default `CAM-SYN`) and `t` (seconds; default: now) are extra body fields. Send each camera's
+  frames **in time order**: timing (`for at least 3 seconds`), grace and cooldown are kept per camera.
+- Pictures whose sides, rounded down to multiples of 32, both exceed the detector input (128 px) go through
+  the **camera pipeline** (tracks, regions, staggered tiles). Smaller pictures are resized to 128 px and go
+  through the **frame pipeline**.
+- `stream: true` is refused, because each frame is one completion. The body limit is 32 MB.
+
+Frames pushed this way also appear on the console: the Live and Overview pages, alerts, evidence
+snapshots. Their alerts go through the same [rule gate](rules-and-approval.md) as camera alerts.
+`tools/demo_frames.py --push` is a small working client.
+
+## The result
+
+`choices[0].message.content` is a JSON object:
+
+| field | what |
+|---|---|
+| `mode` | `stream` (camera pipeline) or `frame` |
+| `alerts` | decisions this frame: `{rule, subject, status}` with status `certain` or `deferred_fail_safe` |
+| `held` | decisions held back by a `hold` policy (`deferred_hold`) |
+| `runtime_events` | what iogp-runtime **raised** or **cleared** this frame, after timing, with `proof` lines, `severity`, `alert` |
+| `tracks` / objects | boxes, classes, track ids, zones, deck position in metres when calibrated |
+| PPE | per person: hard hat (fused from the crop and the detected hard hat), vest, goggles, each `yes` / `no` / `unknown` |
+| tiles | fire/smoke tile states |
+| `guard` | camera-guard state (on `run` cameras) |
+| `timing` | per-stage milliseconds |
+
+An alert from `runtime_events` sounds only if its rule is armed. The console and the evidence record carry
+`armed: true/false`, and `GET /v1/cameras` shows each camera's health and latest alerts.
+
+## Live feed
+
+`GET /api/live/events` is a server-sent-events stream (session cookie) with these events:
+
+- `hello`: the full state;
+- `frame`: per camera, at most 4 Hz;
+- `alert`: with `armed`, the incident id and the snapshot SHA-256;
+- `signals`.

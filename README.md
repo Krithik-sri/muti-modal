@@ -1,7 +1,17 @@
 # muti-modal — VisionGuard360 neuro-symbolic CCTV cascade (Rust inference, Python training)
 
-Oil-rig CCTV safety on the CPU: hard hat, hi-vis vest, fire, smoke, restricted area (intrusion / red
-zone), forklift line of fire. Training stays in one Python notebook; everything that runs on site is Rust.
+Oil-rig CCTV safety on the CPU: hard hat, hi-vis vest, goggles, fire, smoke, restricted area (intrusion /
+red zone), forklift line of fire, working at height (edges), suspended loads, falls. Training stays in one
+Python notebook; everything that runs on site is Rust, behind an operator console with logins, roles and TLS,
+and a rule gate that sounds only approved, MCC-validated rules.
+
+**User guide** ([docs/user-guide](docs/user-guide/README.md), with screenshots):
+[operators](docs/user-guide/operator.md) ·
+[rules, approvals and the MCC gate](docs/user-guide/rules-and-approval.md) ·
+[camera calibration](docs/user-guide/calibration.md) · [administrators](docs/user-guide/administrator.md) · [API](docs/user-guide/api.md) ·
+[troubleshooting](docs/user-guide/troubleshooting.md)
+
+![Operator console: overview](docs/user-guide/img/03-overview.jpg)
 
 ```
 notebooks/vg360_train_export.ipynb   train (SAM) -> calibrate (MCC) -> Lean-check -> OpenVINO IR -> bundle/ + golden/
@@ -11,7 +21,10 @@ crates/vg360-core     no model runtime: decode/NMS, Lean-mirrored geometry + jit
                       soft symbolic filter, three-valued fusion, Kleene routing, Pillow-identical image ops, motion
 crates/vg360-engine   OpenVINO (openvino crate, runtime-linking): FramePipeline (128 px) and CameraPipeline
                       (tile-delta regions + tamserve-boxes ByteTrack, PPE per track, staggered tiles, iogp-runtime)
-crates/vg360-server   OpenAI-compatible GET /v1/models, POST /v1/chat/completions; one-shot CLI
+crates/vg360-calib    rig camera calibration (Rust port of notebooks/vg360_rig_calibration): LSD, vanishing points,
+                      AprilTag bundle adjustment, GA alignment, coverage, twin camera records, calibration guard
+crates/vg360-server   OpenAI-compatible GET /v1/models, POST /v1/chat/completions; operator console (logins,
+                      roles, TLS, rule gate, live view, evidence); cameras over GStreamer/ONVIF; one-shot CLI
 ```
 
 ## The pipeline
@@ -71,6 +84,8 @@ Open `notebooks/vg360_train_export.ipynb` in Colab (one cell) and run it. Sectio
 | `NS_QUICK=1` | 0 | smoke test (small data, few epochs) |
 | `VG360_RUN_CAMERA=0` | 1 | skip section 14 (camera-resolution evaluation through the Python/Rust C-ABI harness) |
 | `VG360_RUN_GEN=0` | 1 | skip section 15 (generalization vs one 6-class YOLOX, 3 seeds) |
+| `NS_MODELS=ltn_alert` | all four | train only these detector variants (the bundle exports `ltn_alert`) |
+| `NS_CFG='{"epochs": 12, "n_train": 900}'` | — | override any `CFG` entry (JSON), e.g. a mid-size run between QUICK and full |
 
 All training uses SAM; every model is evaluated by MCC; the notebook checks the Lean files with the Lean 4
 kernel (no Mathlib). The notebook source is `notebooks/vg360_train_export.py`;
@@ -143,12 +158,16 @@ poly = [[420, 160], [745, 160], [745, 434], [420, 434]]
 ```
 
 `tamserve-boxes onvif --user viewer --password-file …` lists the cameras on the network and their streams.
+`url` may also be a video file path, which replays a recording as a camera (how the user guide's
+screenshots were made, with `tools/demo_frames.py` footage).
 Building with cameras needs GStreamer's development files (`libgstreamer1.0-dev
 libgstreamer-plugins-base1.0-dev`) and, at run time, its decoders (`gstreamer1.0-plugins-good/-bad`,
 `gstreamer1.0-libav`); `--no-default-features` builds the server without them (`serve` / `frame` only).
 Cameras are processed one after another on one thread; for many cameras, batch them per round.
 
 ## Operator console
+
+![Live page](docs/user-guide/img/04-live.jpg)
 
 `vg360-server` serves the operator console from test_clifford (its design, `static/app.css`, and its
 live script, `static/live.js`, extended for fire/smoke tiles, forklifts and fused PPE):
@@ -157,6 +176,7 @@ live script, `static/live.js`, extended for fire/smoke tiles, forklifts and fuse
 |---|---|
 | `/` Overview | camera cards (latest frame, guard state, tracks, alerts per rule), guard alarm banner with re-aim guidance, alert feed |
 | `/live` Live | every camera's latest frame with tracks, zones, PPE, fire/smoke tiles and deck positions; live alerts with snapshots; site signals |
+| `/login` Sign in | user name and password; *Sign out* in the header ends the session |
 | `/rules` Rules & evidence | the IOGP rules, their gate (approval, MCC vs floor, armed / shadow and why) and routing policy; incidents with proof lines and snapshot SHA-256; vesdb status |
 | `/twin` Site twin | the Rig Twin editor (cameras and zones on the deck plan), *Apply to site* |
 | `/settings` Settings | cameras and their grounding (image or deck), guard limits, endpoints |
@@ -278,6 +298,44 @@ and distance bounds used for `in` and `near`. Twin zone rules map to zone nouns 
 `height` → height-zone, `lift` → drop-zone; `[twin_zone_nouns]` to change). A compensated camera composes the
 deck map with the guard's inverse homography, so its feet still land on the right deck spots.
 
+## Camera calibration (`vg360-calib`)
+
+`notebooks/vg360_rig_calibration.ipynb` (single cell) is the reference calibration pipeline and the place
+where its tamper classifier is trained with SAM and scored by MCC. `crates/vg360-calib` ports the runtime
+parts to Rust:
+
+```bash
+vg360-calib calibrate --ga ga_deck.json --frames snapshots/ --out calib/   # twin_cameras.json, overlays, coverage
+```
+
+The run covers the temporal median, LSD lines, vanishing points (focal length, up, deck axes), AprilTag
+detection, IPPE and a joint bundle adjustment with VP priors, held-out tag checkpoints and a quality gate.
+It then aligns the GA drawing (scale from the tags) and refines each camera on the GA lines. It finishes
+with coverage, blind spots and overlaps, `vg360.twin-cameras/v1` records, overlays and a deck SVG.
+
+With `[calibration] dir = "calib"` and `calibration = "<id>"` per camera, `vg360-server` does three things:
+
+- it uses the measured camera models;
+- it runs each calibration through the Lean-proved lifecycle in `proofs/Calibration.lean`: PROPOSED, then
+  an engineer confirms on the **Calibration** page, and INVALID when the camera moves, until a new proposal
+  is confirmed;
+- it watches every calibrated camera with the tamper monitor (5-class features, metric deck shift from the
+  measured rotation, k-consecutive debounce).
+
+A calibrated camera's geometric alerts, from rules with a zone or a distance, sound only while its
+calibration is confirmed and valid. See [docs/user-guide/calibration.md](docs/user-guide/calibration.md)
+for what is ported and what stays in the notebook (LINEA, the GA drawing vectoriser, the floor plan from
+the CCTV alone, as-built comparison).
+
+Parity:
+
+- `cargo test -p vg360-calib` covers geometry conventions against the engine's camera, LSD, VPs, IPPE,
+  soft-L1 LM, coverage rings, and the lifecycle against every Lean theorem, exhaustively.
+- `python tools/calib_synthetic.py DIR && VG360_CALIB_DATA=DIR cargo test -p vg360-calib --test synthetic`
+  calibrates the notebook's own synthetic deck and requires a deck error p90 below 25 cm per camera. The
+  initialisation and bundle adjustment on the notebook's own observations agree with scipy's solution to
+  within 3 cm.
+
 ## Parity tests
 
 * `cargo test -p vg360-core` replays `tests/golden/*.json`: geometry and certificates, decode + NMS + soft
@@ -293,12 +351,17 @@ deck map with the guard's inverse homography, so its feet still land on the righ
 Cargo.toml                    workspace (vg360-core, vg360-engine, vg360-server)
 crates/vg360-core/src         adapter bundle decode filter fusion geometry imageops motion routing states
 crates/vg360-engine/src       ov (OpenVINO model) models frame (FramePipeline) camera (CameraPipeline)
-crates/vg360-server/src       main.rs (axum server + CLI), site.rs (cameras), live.rs, console.rs, evidence.rs, twin.rs
+crates/vg360-server/src       main.rs (axum server + CLI), site.rs (cameras), live.rs, console.rs, evidence.rs, twin.rs,
+                              gate.rs (approval + MCC), auth.rs (users, roles, sessions, keys), access.rs (HTTP layer, TLS)
 crates/vg360-server/static    console assets from test_clifford (app.css, live.js, twin/index.html)
-notebooks/                    vg360_train_export.py (cell source) and .ipynb
+notebooks/                    vg360_train_export.py (cell source) and .ipynb; vg360_rig_calibration.py / .ipynb
 proofs/                       NSYolox.lean (NS detector), MergedRouting.lean (routing soundness), DeckCerts.lean
-                              (deck certificates);
+                              (deck certificates), Calibration.lean (calibration lifecycle, VP focal identity,
+                              coverage partition, tamper debounce);
                               the per-run certificate files are exported into bundle/proofs/
 tests/golden/                 core parity vectors
-tools/                        golden.py, mknb.py, export_section.py (section 12i of the notebook)
+tools/                        golden.py, mknb.py, export_section.py (section 12i of the notebook),
+                              demo_frames.py (synthetic rig footage from the notebook's scene generator),
+                              calib_synthetic.py (the calibration notebook's synthetic deck for vg360-calib tests)
+docs/user-guide/              operator, rules/approval, administrator, API and troubleshooting guides + screenshots
 ```
