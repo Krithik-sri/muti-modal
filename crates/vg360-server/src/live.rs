@@ -185,7 +185,7 @@ pub fn summary(camera: &str, v: &Value, t: f64) -> Value {
     json!({
         "camera": camera, "t": (t * 1000.0).round() / 1000.0,
         "ms": v["timing"]["total_ms"].as_f64().unwrap_or(0.0),
-        "mode": guard["mode"].as_str().unwrap_or("Aligned"),
+        "mode": guard["mode"].as_str(),
         "status": guard["status"].as_str().unwrap_or("Ok"),
         "guard_label": guard["label"], "guidance": guard["guidance"], "ref_box": guard["ref_box"],
         "calibrating": guard["reference_ready"] == false,

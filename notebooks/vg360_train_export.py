@@ -63,6 +63,7 @@ CFG = dict(
     tile_stride=16,     # fire/smoke windows: 32 px at stride 16 (overlapping) on 128-px frames
     port=8000, install_lean=os.path.isdir("/content"), lean_toolchain="leanprover/lean4:v4.31.0",
 )
+CFG.update(json.loads(os.environ.get("NS_CFG", "{}")))   # overrides, e.g. NS_CFG='{"epochs": 12, "n_train": 900}'
 C = len(CFG["classes"]); P_, H_, F_ = 0, 1, 2
 
 def sanitize(o):

@@ -20,6 +20,18 @@ jobs:
       - run: pip install numpy pillow torch --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
       - run: python tools/golden.py
       - run: cargo test -p vg360-core --locked
+  calib-synthetic:
+    # the calibration notebook renders its synthetic deck; the Rust calibration must meet the notebook's
+    # success threshold on it, and its bundle adjustment must agree with scipy's on the notebook's observations
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: dtolnay/rust-toolchain@stable
+      - run: pip install numpy scipy shapely matplotlib opencv-contrib-python-headless requests torch torchvision --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+      - run: python tools/calib_synthetic.py /tmp/calib_syn --ba
+      - run: VG360_CALIB_DATA=/tmp/calib_syn cargo test --release -p vg360-calib --locked --test synthetic -- --nocapture
   lean:
     # proofs/*.lean with the Lean kernel (no Mathlib)
     runs-on: ubuntu-latest

@@ -34,7 +34,7 @@
     }
     svg.innerHTML = g;
     el.querySelector(".stat").textContent =
-      `${m.fps.toFixed(1)} fps · ${l.ms.toFixed(0)} ms · ${l.people.length} tracked · ${l.mode}${l.status !== "Ok" ? " · guard " + (l.guard_label || l.status) : ""}` +
+      `${m.fps.toFixed(1)} fps · ${l.ms.toFixed(0)} ms · ${l.people.length} tracked${l.mode ? " · " + l.mode : ""}${l.status !== "Ok" ? " · guard " + (l.guard_label || l.status) : ""}` +
       (l.calibrating ? " · capturing guard reference" : "") + (l.height_m != null ? ` · h ${l.height_m.toFixed(1)} m` : "") +
       ((l.guidance || []).length ? " · " + l.guidance.join(" · ") : "");
   }
@@ -46,7 +46,7 @@
     li.innerHTML = `<span class="t">${a.t.toFixed(1)}s</span><span class="chip r">${esc(a.rule)}</span>` +
       `<span class="who">${esc(a.camera)} ${esc(a.track)} — ${esc(a.kind)} ${esc(a.alert)}</span>` +
       `<span class="pill ${a.armed ? "bad" : "warn"}">${a.armed ? "armed" : "shadow"}</span>` +
-      (a.incident && a.snapshot_sha256 ? ` <a href="/api/evidence/${encodeURIComponent(a.incident)}/snapshot.jpg" target="_blank">snapshot</a> <code>${esc(a.snapshot_sha256.slice(0, 10))}</code>` : "");
+      (a.incident && a.snapshot_sha256 ? `<span class="snap"><a href="/api/evidence/${encodeURIComponent(a.incident)}/snapshot.jpg" target="_blank">snapshot</a> <code>${esc(a.snapshot_sha256.slice(0, 10))}</code></span>` : "");
     feed.prepend(li);
     while (feed.children.length > 40) feed.lastChild.remove();
   }

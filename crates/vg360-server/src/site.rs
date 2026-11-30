@@ -91,6 +91,24 @@ impl Default for Http {
     }
 }
 
+/// `[calibration]`: vg360-calib's output for this site (see calib.rs).
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct CalibrationSection {
+    pub dir: PathBuf,
+    pub tamper_model: Option<PathBuf>,
+    #[serde(default = "one")]
+    pub every_s: f64,
+    #[serde(default = "tol")]
+    pub tol_m: f64,
+}
+fn one() -> f64 {
+    1.0
+}
+fn tol() -> f64 {
+    0.10
+}
+
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct RulesSection {
@@ -177,6 +195,9 @@ pub struct CameraCfg {
     pub px_per_metre: Option<f64>,
     /// this camera's id in the Rig Twin: its deck model and deck zones come from the applied twin
     pub twin_camera: Option<String>,
+    /// this camera's id in vg360-calib's twin_cameras.json ([calibration] dir): the calibrated camera model
+    /// replaces the twin's (or gives one), under the calibration lifecycle
+    pub calibration: Option<String>,
     #[serde(default, rename = "zone")]
     pub zones: Vec<ZoneSpec>,
     /// tamserve-boxes' motion mask (shares of width and height) — kept for its light meter
@@ -213,6 +234,7 @@ pub struct SiteCfg {
     pub alerts: Alerts,
     #[serde(default)]
     pub rules: RulesSection,
+    pub calibration: Option<CalibrationSection>,
     #[serde(default, rename = "camera")]
     pub cameras: Vec<CameraCfg>,
 }
@@ -318,6 +340,12 @@ pub fn load(path: &Path) -> Result<(SiteCfg, Vec<Camera>, Vec<(String, CameraSit
         });
         if c.twin_camera.is_some() && !c.zones.is_empty() {
             return Err(err("give `twin_camera` (deck zones from the twin) or `[[camera.zone]]` (image zones), not both"));
+        }
+        if c.calibration.is_some() && !c.zones.is_empty() {
+            return Err(err("a calibrated camera works on the deck: take its zones from the Rig Twin (`twin_camera`), not `[[camera.zone]]` image zones"));
+        }
+        if c.calibration.is_some() && cfg.calibration.is_none() {
+            return Err(err("`calibration` needs a [calibration] section (dir = vg360-calib's output)"));
         }
         sites.push((c.name.clone(), CameraSite { zones: z, px_per_metre: c.px_per_metre, camera: None }));
     }

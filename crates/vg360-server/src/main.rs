@@ -27,6 +27,7 @@ use vg360_engine::{CameraPipeline, FramePipeline};
 
 mod access;
 mod auth;
+mod calib;
 mod console;
 mod evidence;
 mod gate;
@@ -84,10 +85,19 @@ pub(crate) struct App {
     /// which rules may sound (approval + MCC); the rest run in shadow
     pub gate: gate::Gate,
     pub security: access::Security,
+    /// vg360-calib calibrations under the lifecycle (run mode with [calibration])
+    pub calib: Option<calib::Calibrations>,
 }
 
 impl App {
-    fn new(engine: Engine, evidence: Evidence, site: SiteInfo, gate: gate::Gate, security: access::Security) -> AppRef {
+    fn new(
+        engine: Engine,
+        evidence: Evidence,
+        site: SiteInfo,
+        gate: gate::Gate,
+        security: access::Security,
+        calib: Option<calib::Calibrations>,
+    ) -> AppRef {
         // provenance of this deployment: rule set and models
         let b = &engine.frame.sh.bundle;
         let models = [("detector", &b.det.model), ("ppe", &b.ppe.model), ("fire", &b.fire.model)]
@@ -99,6 +109,17 @@ impl App {
         let armed: Vec<&str> = gate.rows.iter().filter(|r| r.armed).map(|r| r.id.as_str()).collect();
         eprintln!("rule gate ({}): {} of {} armed {:?}", gate.mode.label(), armed.len(), gate.rows.len(), armed);
         eprintln!("access: {}", security.describe());
+        if let Some(c) = &calib {
+            for (name, cc) in c.cameras.lock().unwrap().iter() {
+                let lc = cc.p.lifecycle.map(|l| format!("{} pending={}", l.state.label(), l.pending)).unwrap_or_default();
+                eprintln!(
+                    "calibration {name} <- {} ({}): {lc}, confirmed by {:?}",
+                    cc.id, cc.record["calibration"]["state"], cc.p.confirmed_by
+                );
+                evidence.camera_event(name, "calibration-loaded", json!({"calibration": cc.id, "record_sha256": cc.p.record_sha256,
+                    "state": cc.record["calibration"]["state"], "lifecycle": cc.p.lifecycle, "proposed_by": cc.p.proposed_by, "confirmed_by": cc.p.confirmed_by}));
+            }
+        }
         Arc::new(App {
             engine: Arc::new(Mutex::new(engine)),
             status: Status::default(),
@@ -108,6 +129,7 @@ impl App {
             guard_seen: Mutex::new(HashMap::new()),
             gate,
             security,
+            calib,
         })
     }
 }
@@ -236,6 +258,22 @@ fn err(code: StatusCode, msg: impl Into<String>) -> Response {
 /// Analyse one picture and feed the console: live frame, alerts with snapshots and evidence, guard changes.
 pub(crate) fn process(app: &App, rgb: &Rgb, camera: &str, t: f64) -> Result<Value, String> {
     let (v, frame) = app.engine.lock().unwrap().analyse(rgb, camera, t)?;
+    if let Some(cal) = &app.calib {
+        if let Some((chk, changed)) = cal.observe(camera, rgb, t) {
+            if let Some((from, to)) = changed {
+                let voided = from.pending && !to.pending;
+                app.evidence.camera_event(camera, "calibration-guard-state-changed",
+                    json!({"t": t, "from_state": from.state.label(), "to_state": to.state.label(), "proposal_voided": voided, "check": chk["check"]}));
+                eprintln!(
+                    "calibration guard {camera}: {} -> {}{} ({})",
+                    from.state.label(),
+                    to.state.label(),
+                    if voided { ", pending proposal voided" } else { "" },
+                    chk["check"]["alarm_class"]
+                );
+            }
+        }
+    }
     app.live.frame(camera, &v, &frame);
     let guard = &v["guard"];
     if !guard.is_null() {
@@ -253,9 +291,17 @@ pub(crate) fn process(app: &App, rgb: &Rgb, camera: &str, t: f64) -> Result<Valu
         for e in raised {
             let subject = e["subject"].as_str().unwrap_or("");
             let track = v["tracks"].as_array().into_iter().flatten().find(|o| o["id"] == subject);
+            let rule = e["rule"].as_str().unwrap_or("");
+            // a calibrated camera's geometric alerts sound only with a confirmed, valid calibration
+            let cal_block = app
+                .calib
+                .as_ref()
+                .and_then(|c| c.zone_ok(camera))
+                .filter(|(ok, _)| !ok && app.gate.geometric(rule))
+                .map(|(_, why)| why);
+            let armed = app.gate.armed(rule) && cal_block.is_none();
             let extra = json!({"box": track.map(|o| o["box"].clone()), "deck_m": track.map(|o| o["deck_m"].clone()),
-                               "guard": guard["status"], "analytics": guard["mode"]});
-            let armed = app.gate.armed(e["rule"].as_str().unwrap_or(""));
+                               "guard": guard["status"], "analytics": guard["mode"], "calibration_block": cal_block});
             let (incident, sha) = app.evidence.incident(camera, e, extra, &jpg, armed);
             app.live.alert(
                 json!({"t": app.live.started.elapsed().as_secs_f64(), "rule": e["rule"], "camera": camera, "track": subject,
@@ -390,7 +436,14 @@ pub(crate) fn apply_twin(app: &App, v: Value, save: bool) -> Result<Value, Strin
         let s = app.site.lock().unwrap();
         (s.cameras.iter().filter_map(|c| Some((c.name.clone(), c.twin_camera.clone()?))).collect::<Vec<_>>(), s.nouns.clone())
     };
-    let a = twin::apply(&v, &links, &nouns)?;
+    let mut a = twin::apply(&v, &links, &nouns)?;
+    if let Some(cal) = &app.calib {
+        for (name, site) in a.sites.iter_mut() {
+            if let Some(c) = cal.runtime_camera(name) {
+                site.camera = Some(c); // the calibrated camera replaces the twin's model
+            }
+        }
+    }
     {
         let mut e = app.engine.lock().unwrap();
         for (name, site) in &a.sites {
@@ -429,6 +482,40 @@ fn page(f: Page) -> axum::routing::MethodRouter {
     get(move |X(a): X<AppRef>, X(w): X<auth::Identity>| async move { html(f(&a, &w)) })
 }
 
+async fn calib_file(
+    axum::Extension(app): axum::Extension<AppRef>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Response {
+    let Some(p) = app.calib.as_ref().and_then(|c| c.file(&name)) else {
+        return err(StatusCode::NOT_FOUND, "no such calibration file");
+    };
+    let ct = if name.ends_with(".svg") { "image/svg+xml" } else { "image/png" };
+    match std::fs::read(&p) {
+        Ok(b) => ([(axum::http::header::CONTENT_TYPE, ct), (axum::http::header::CACHE_CONTROL, "no-cache")], b).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn calib_action(
+    axum::Extension(app): axum::Extension<AppRef>,
+    axum::Extension(who): axum::Extension<auth::Identity>,
+    axum::extract::Path((cam, action)): axum::extract::Path<(String, String)>,
+) -> Response {
+    let Some(cal) = app.calib.as_ref() else { return err(StatusCode::NOT_FOUND, "no [calibration] on this site") };
+    let r = match action.as_str() {
+        "confirm" => cal.confirm(&cam, &who.name).map(|v| ("calibration-confirmed", v)),
+        "propose" => cal.propose(&cam, &who.name).map(|v| ("calibration-proposed", v)),
+        _ => return err(StatusCode::NOT_FOUND, "unknown action"),
+    };
+    match r {
+        Ok((ty, v)) => {
+            app.evidence.camera_event(&cam, ty, v);
+            axum::response::Redirect::to("/calibration").into_response()
+        }
+        Err(e) => err(StatusCode::CONFLICT, e),
+    }
+}
+
 fn router(app: AppRef) -> Router {
     use axum::extract::Extension as X;
     Router::new()
@@ -442,6 +529,9 @@ fn router(app: AppRef) -> Router {
         .route("/rules", page(console::rules))
         .route("/twin", page(console::twin))
         .route("/settings", page(console::settings))
+        .route("/calibration", page(console::calibration))
+        .route("/api/calibration/files/{name}", get(calib_file))
+        .route("/api/calibration/{cam}/{action}", post(calib_action))
         .route("/app.css", get(|| async { asset("text/css", include_str!("../static/app.css")) }))
         .route("/live.js", get(|| async { asset("text/javascript", include_str!("../static/live.js")) }))
         .route("/twin/index.html", get(|| async { asset("text/html; charset=utf-8", include_str!("../static/twin/index.html")) }))
@@ -619,7 +709,7 @@ fn main() {
                     state: state.clone(),
                 })?;
                 let tls = sec.tls.clone();
-                let app = App::new(e, ev, site, g, sec);
+                let app = App::new(e, ev, site, g, sec, None);
                 let addr = arg(&args, "--addr").unwrap_or_else(|| "0.0.0.0:8000".into());
                 access::serve(router(app), &addr, tls)
             }
@@ -657,7 +747,19 @@ fn main() {
                 for (c, (name, s)) in cfg.cameras.iter().zip(sites) {
                     infos.push(CamInfo {
                         name: name.clone(),
-                        source: tamserve_boxes::config::host(c.url.as_deref().or(c.onvif.as_deref()).unwrap_or("")),
+                        source: {
+                            let u = c.url.as_deref().or(c.onvif.as_deref()).unwrap_or("");
+                            let h = tamserve_boxes::config::host(u);
+                            if h.is_empty() {
+                                // a recording: its file name (no host, nothing secret)
+                                format!(
+                                    "file {}",
+                                    std::path::Path::new(u).file_name().map(|f| f.to_string_lossy()).unwrap_or_default()
+                                )
+                            } else {
+                                h
+                            }
+                        },
                         twin_camera: c.twin_camera.clone(),
                         calibrated: false,
                         zones: s.zones.len(),
@@ -679,7 +781,28 @@ fn main() {
                     guard: gcfg.is_some(),
                     guard_text,
                 };
-                let app = App::new(e, ev, info, g, sec);
+                let calib = match &cfg.calibration {
+                    Some(c) => {
+                        let links: Vec<(String, String)> =
+                            cfg.cameras.iter().filter_map(|k| Some((k.name.clone(), k.calibration.clone()?))).collect();
+                        let cal =
+                            calib::Calibrations::load(&c.dir, c.tamper_model.as_deref(), &links, &state, c.every_s, c.tol_m)?;
+                        for (name, _) in &links {
+                            if let (Some(rc), Some(k)) = (cal.runtime_camera(name), cfg.cameras.iter().find(|k| &k.name == name))
+                            {
+                                if k.twin_camera.is_none() {
+                                    e.camera.set_site(
+                                        name,
+                                        vg360_engine::CameraSite { zones: vec![], px_per_metre: None, camera: Some(rc) },
+                                    );
+                                }
+                            }
+                        }
+                        Some(cal)
+                    }
+                    None => None,
+                };
+                let app = App::new(e, ev, info, g, sec, calib);
                 // the twin applied in the console last time, else the one named in site.toml
                 let saved = state.join("twin.json");
                 let twin_file = if saved.exists() { Some(saved) } else { cfg.twin.clone() };

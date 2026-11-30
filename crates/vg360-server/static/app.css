@@ -66,7 +66,7 @@ footer { color: #5f6b7a; font-size: 12px; padding: 14px 24px 24px; text-align: c
 .pill.bad { background: rgba(240, 82, 79, .9); color: #fff; }
 
 .feed ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
-.feed li { display: grid; grid-template-columns: 48px 52px 1fr auto; gap: 8px; align-items: center; padding: 6px 4px; border-bottom: 1px solid #202834; font-size: 13px; }
+.feed li { display: grid; grid-template-columns: 40px max-content 1fr auto; gap: 8px; align-items: center; padding: 6px 4px; border-bottom: 1px solid #202834; font-size: 13px; }
 .feed .t { color: var(--mute); font-variant-numeric: tabular-nums; text-align: right; }
 .chip.r { background: rgba(245, 165, 36, .14); color: var(--amber); text-align: center; }
 .more { display: block; margin-top: 10px; color: var(--blue); font-size: 13px; }
@@ -181,3 +181,13 @@ form.login label{display:flex;flex-direction:column;gap:.25rem;font-size:.9rem}
 form.login input{font:inherit;padding:.5rem;border-radius:6px;border:1px solid #8886;background:transparent;color:inherit}
 form.login button{font:inherit;padding:.55rem;border-radius:6px;border:0;background:#0b6e4f;color:#fff;cursor:pointer}
 .banner.bad{background:#b3261e;color:#fff;padding:.5rem 1rem}
+.feed li .snap { grid-column: 2 / -1; font-size: 12px; color: var(--mute); }
+.feed li .who { min-width: 0; overflow-wrap: anywhere; }
+
+/* calibration page */
+.calgrid{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:1rem;align-items:start}
+.calgrid img{width:100%;border-radius:8px;display:block}
+.calgrid dl{display:grid;grid-template-columns:auto 1fr;gap:.25rem .8rem;margin:0;font-size:.9rem}
+.calgrid dt{opacity:.65}
+img.plan{width:100%;background:#f7f7f4;border-radius:8px}
+@media (max-width: 900px){.calgrid{grid-template-columns:1fr}}
