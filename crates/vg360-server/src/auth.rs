@@ -246,6 +246,7 @@ pub fn required(method: &str, path: &str) -> Option<Role> {
         ("POST", "/api/signals") => Some(Role::Operator),
         ("POST", p) if p.starts_with("/api/cameras/") => Some(Role::Operator),
         ("POST", "/api/twin") => Some(Role::Engineer),
+        ("POST", p) if p.starts_with("/api/calibration/") => Some(Role::Engineer),
         ("GET", _) => Some(Role::Viewer),
         _ => Some(Role::Admin),
     }
@@ -306,6 +307,7 @@ mod tests {
         a.logout(&tok);
         assert!(a.identify(Some(&tok), None).is_none());
         assert_eq!(required("POST", "/api/twin"), Some(Role::Engineer));
+        assert_eq!(required("POST", "/api/calibration/CAM-1/confirm"), Some(Role::Engineer));
         assert_eq!(required("GET", "/login"), None);
         assert!(allowed(&who, "POST", Role::Api), "an operator may push frames");
         assert!(same_origin(Some("rig7:8443"), Some("https://rig7:8443"), None));

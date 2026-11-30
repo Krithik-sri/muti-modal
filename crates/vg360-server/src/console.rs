@@ -7,6 +7,7 @@
 //! | `/live` Live | every camera's latest frame with tracks, zones, PPE, fire/smoke tiles; live alerts; site signals |
 //! | `/rules` Rules & evidence | the IOGP rules, their approval + MCC gate (armed / shadow and why), routing policy, incidents with snapshots and proofs, vesdb |
 //! | `/twin` Site twin | Rig Twin editor: cameras and zones on the deck plan, *Apply to site* |
+//! | `/calibration` Calibration | vg360-calib calibrations: overlays, quality, lifecycle (PROPOSED → confirm), tamper checks, deck coverage |
 //! | `/settings` Settings | cameras, grounding (image / deck), guard limits, endpoints |
 use crate::auth::{Identity, Role};
 use crate::App;
@@ -40,6 +41,7 @@ fn shell(app: &App, who: &Identity, active: &str, body: &str) -> String {
         ("/live", if live { "Live ●" } else { "Live" }),
         ("/rules", "Rules & evidence"),
         ("/twin", "Site twin"),
+        ("/calibration", "Calibration"),
         ("/settings", "Settings"),
     ];
     let mut n = String::new();
@@ -79,7 +81,7 @@ fn alert_li(a: &Value) -> String {
     let incident = a["incident"].as_str().unwrap_or("");
     let snap = if !incident.is_empty() {
         format!(
-            r#" <a href="/api/evidence/{0}/snapshot.jpg" target="_blank">snapshot</a> <code>{1}</code>"#,
+            r#"<span class="snap"><a href="/api/evidence/{0}/snapshot.jpg" target="_blank">snapshot</a> <code>{1}</code></span>"#,
             esc(incident),
             esc(&a["snapshot_sha256"].as_str().unwrap_or("").chars().take(10).collect::<String>())
         )
@@ -165,14 +167,14 @@ pub fn overview(app: &App, who: &Identity) -> String {
         let _ = write!(
             b,
             r#"<a class="card cam{alarm}" href="/live"><div class="thumb"><img src="/api/live/{eid}/frame.jpg" alt="{eid}" loading="lazy">
-<span class="pill {tone}">{label}</span><span class="lens">{mode}</span></div>
+<span class="pill {tone}">{label}</span>{mode}</div>
 <div class="meta"><div><strong>{eid}</strong> {src}</div><div class="sub">{fps:.1} fps · {ms:.0} ms/frame · {n} tracked</div>
 <div class="chips">{rules}</div></div></a>"#,
             alarm = if st != "Ok" { " alarm" } else { "" },
             eid = esc(id),
             tone = guard_tone(st),
             label = esc(l["guard_label"].as_str().unwrap_or("NO GUARD")),
-            mode = esc(l["mode"].as_str().unwrap_or("")),
+            mode = l["mode"].as_str().map(|m| format!(r#"<span class="lens">{}</span>"#, esc(m))).unwrap_or_default(),
             src = esc(c["source"].as_str().unwrap_or("")),
             fps = c["fps"].as_f64().unwrap_or(0.0),
             ms = l["ms"].as_f64().unwrap_or(0.0),
@@ -193,6 +195,7 @@ pub fn overview(app: &App, who: &Identity) -> String {
 
 pub fn live(app: &App, who: &Identity) -> String {
     let op = who.can(Role::Operator);
+    let guard = app.site.lock().unwrap().guard;
     let snap = app.live.snapshot();
     let sig = app.live.signals.read().unwrap().clone();
     let mut b = String::from(r#"<h1>Live analytics <span class="pill" id="live-state">connecting…</span></h1>"#);
@@ -212,7 +215,7 @@ pub fn live(app: &App, who: &Identity) -> String {
 <figcaption class="caption"><strong>{id}</strong> {src} · <span class="stat">starting…</span>
 {reref}</figcaption></figure>"#,
             src = esc(c["source"].as_str().unwrap_or("")),
-            reref = if op {
+            reref = if op && guard {
                 format!(
                     r#"<form method="post" action="/api/cameras/{id}/reference" style="display:inline"><button title="after re-aiming the camera">re-capture guard reference</button></form>"#
                 )
@@ -368,6 +371,15 @@ pub fn settings(app: &App, who: &Identity) -> String {
             if s.guard { "on" } else { "off" }
         );
     }
+    if s.cameras.is_empty() {
+        for id in app.live.cams.read().unwrap().keys() {
+            let _ = write!(
+                b,
+                "<tr><td><strong>{}</strong></td><td>frames pushed to <code>/v1/chat/completions</code></td><td>image, bundle px/m</td><td>bundle</td><td>off</td></tr>",
+                esc(id)
+            );
+        }
+    }
     let _ = write!(
         b,
         r#"</table></section><section class="card"><h3>Camera guard</h3><p class="note">{}</p></section>
@@ -386,4 +398,134 @@ pub fn settings(app: &App, who: &Identity) -> String {
     );
     drop(s);
     shell(app, who, "/settings", &b)
+}
+
+pub fn calibration(app: &App, who: &Identity) -> String {
+    let Some(cal) = app.calib.as_ref() else {
+        let b = r#"<h1>Calibration</h1><section class="card"><p class="note">No <code>[calibration]</code> on this site. Calibrate the cameras with <code>vg360-calib calibrate --ga ga_deck.json --frames DIR --out calib</code> (snapshots + AprilTags + the GA drawing), then add <code>[calibration] dir = "calib"</code> and <code>calibration = "&lt;id&gt;"</code> to each <code>[[camera]]</code> in site.toml.</p></section>"#;
+        return shell(app, who, "/calibration", b);
+    };
+    let eng = who.can(Role::Engineer);
+    let st = &cal.site;
+    let mut b = format!(
+        r#"<h1>Calibration <small>{} {}</small></h1>
+<p class="note">Each camera was calibrated by <code>vg360-calib</code> from its snapshots, the AprilTags (metric scale, links between cameras) and the GA drawing. A calibration is <b>PROPOSED</b> until an engineer checks its overlay and <b>confirms</b> it; until then, and whenever the camera has moved (<b>INVALID</b>), the camera's geometric alerts (zones, distances) are recorded but not sounded. Only a new proposal followed by a confirmation clears INVALID (Lean <code>only_confirm_clears_invalid</code>). Tamper monitor: {}.</p>
+<section class="kpis"><div class="kpi"><b>{:.1} %</b><span>deck covered</span><em>{} m² walkable</em></div><div class="kpi"><b>{:.1} %</b><span>seen by 2+ cameras</span><em>overlaps</em></div><div class="kpi"><b>{}</b><span>blind spots</span><em>largest {} m²</em></div></section>"#,
+        esc(st["site"].as_str().unwrap_or("")),
+        esc(st["deck"].as_str().unwrap_or("")),
+        esc(&cal.model_label),
+        st["covered_fraction"].as_f64().unwrap_or(0.0) * 100.0,
+        st["walkable_m2"],
+        st["multi_covered_fraction"].as_f64().unwrap_or(0.0) * 100.0,
+        st["blind_spots"].as_array().map(|a| a.len()).unwrap_or(0),
+        st["blind_spots"][0]["area_m2"]
+    );
+    for (name, c) in cal.cameras.lock().unwrap().iter() {
+        let q = &c.record["calibration"]["quality"];
+        let lc = c.p.lifecycle;
+        let state = lc.map(|l| l.state.label()).unwrap_or("INVALID");
+        let pending = lc.is_some_and(|l| l.pending);
+        let label = if c.record["calibration"]["state"] == "NEEDS_REVIEW" {
+            ("bad", "NEEDS REVIEW".to_string())
+        } else if state == "INVALID" && !pending {
+            ("bad", "INVALID".into())
+        } else if c.p.confirmed_by.is_some() && state != "INVALID" {
+            (if state == "OK" { "ok" } else { "warn" }, format!("CONFIRMED · {state}"))
+        } else {
+            ("warn", if pending { "PROPOSED · awaiting confirmation".into() } else { state.to_string() })
+        };
+        let reasons: Vec<String> =
+            q["review_reasons"].as_array().into_iter().flatten().filter_map(|r| r.as_str()).map(esc).collect();
+        let cps: Vec<String> = q["checkpoints"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| {
+                format!(
+                    "tag {} edge {:+.2} %{}",
+                    r["tag"],
+                    r["edge_err_pct"].as_f64().unwrap_or(0.0),
+                    r["cross_camera_m"]
+                        .as_f64()
+                        .map(|m| format!(", cameras agree within {:.1} cm", m * 100.0))
+                        .unwrap_or_default()
+                )
+            })
+            .collect();
+        let last = c
+            .last
+            .as_ref()
+            .map(|l| {
+                let k = &l["check"];
+                format!(
+                    "{} · deck shift {} m · rotation {}° · {} consecutive{}",
+                    esc(k["class"].as_str().unwrap_or("")),
+                    k["deck_shift_p90_m"],
+                    k["rotation_deg"],
+                    k["consecutive"],
+                    if k["alarm"] == true {
+                        format!(" · <b>ALARM {}</b>", esc(k["alarm_class"].as_str().unwrap_or("")))
+                    } else {
+                        String::new()
+                    }
+                )
+            })
+            .unwrap_or_else(|| "no check yet".into());
+        let buttons = if eng {
+            let mut x = String::new();
+            if pending {
+                let _ = write!(
+                    x,
+                    r#"<form method="post" action="/api/calibration/{0}/confirm" style="display:inline"><button title="I checked the overlay: green GA lines lie on the deck lines">Confirm calibration</button></form> "#,
+                    esc(name)
+                );
+            }
+            let _ = write!(
+                x,
+                r#"<form method="post" action="/api/calibration/{0}/propose" style="display:inline"><button title="after re-running vg360-calib, or after the camera was put back">Propose again</button></form>"#,
+                esc(name)
+            );
+            x
+        } else {
+            String::new()
+        };
+        let _ = write!(
+            b,
+            r#"<section class="card"><h3>{name} <small>calibration {id} · {method}</small> <span class="pill {tone}">{label}</span></h3>
+<div class="calgrid"><a href="/api/calibration/files/overlay_{id}.png" target="_blank"><img src="/api/calibration/files/overlay_{id}.png" alt="overlay {id}" loading="lazy"></a>
+<dl><dt>focal</dt><dd>{f} px (vanishing points {vpf} px)</dd><dt>position</dt><dd>{pos} m · yaw {yaw}° · pitch {pitch}°</dd>
+<dt>tags</dt><dd>{nt} in the fit · corner RMS {rms} px</dd><dt>GA lines</dt><dd>{gam} matched · line RMS {grms} px · {refined}</dd>
+<dt>checkpoints</dt><dd>{cps}</dd><dt>coverage</dt><dd>{cov} m² · detection range {rng} m</dd>
+<dt>review</dt><dd>{rev}</dd><dt>proposed</dt><dd>{pby} {pat}</dd><dt>confirmed</dt><dd>{cby} {cat}</dd><dt>tamper check</dt><dd>{last}</dd></dl></div>
+<p class="note">Red: lines detected in the camera's background; green: the GA drawing projected through this calibration. Confirm only if the green lines lie on the deck's real lines.</p>{buttons}</section>"#,
+            name = esc(name),
+            id = esc(&c.id),
+            method = esc(c.record["calibration"]["method"].as_str().unwrap_or("")),
+            tone = label.0,
+            label = esc(&label.1),
+            f = c.record["calibration"]["intrinsics"]["f_px"],
+            vpf = q["vp_focal_px"],
+            pos = c.record["calibration"]["extrinsics"]["position_m"],
+            yaw = c.record["calibration"]["extrinsics"]["yaw_deg"],
+            pitch = c.record["calibration"]["extrinsics"]["pitch_down_deg"],
+            nt = q["tags_in_fit"],
+            rms = q["tag_corner_rms_px"],
+            gam = q["match_ratio"],
+            grms = q["rms_px"],
+            refined = if q["ga_refined"] == true { "camera refined on the GA" } else { "tag solution kept" },
+            cps = if cps.is_empty() { "none".into() } else { cps.join("; ") },
+            cov = c.record["coverage"]["coverage_m2"],
+            rng = c.record["coverage"]["max_detection_range_m"],
+            rev = if reasons.is_empty() { "none".into() } else { reasons.join("; ") },
+            pby = esc(c.p.proposed_by.as_deref().unwrap_or("—")),
+            pat = esc(c.p.proposed_at.as_deref().unwrap_or("")),
+            cby = esc(c.p.confirmed_by.as_deref().unwrap_or("—")),
+            cat = esc(c.p.confirmed_at.as_deref().unwrap_or("")),
+        );
+    }
+    let _ = write!(
+        b,
+        r#"<section class="card embed"><h3>Deck coverage <small>FOV of each camera, blind spots (walkable deck no camera sees a standing person on)</small></h3><img class="plan" src="/api/calibration/files/deck_coverage.svg" alt="deck coverage"></section>"#
+    );
+    shell(app, who, "/calibration", &b)
 }

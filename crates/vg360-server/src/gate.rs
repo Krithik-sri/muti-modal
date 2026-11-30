@@ -60,6 +60,9 @@ pub struct RuleRow {
     pub validated: bool,
     pub armed: bool,
     pub reason: String,
+    /// depends on camera geometry (a zone, or a distance / under relation): suppressed while a calibrated
+    /// camera's calibration is unconfirmed or INVALID (Lean `mayEmitZoneAlert`)
+    pub geometric: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -126,6 +129,12 @@ impl Gate {
                 });
             }
             let armed = why.is_empty();
+            let geometric = r["entities"].as_array().into_iter().flatten().any(|e| e["kind"] == "zone")
+                || r["conditions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|c| c["type"] == "spatial" && matches!(c["relation"].as_str(), Some("near" | "under" | "in")));
             rows.push(RuleRow {
                 id,
                 severity,
@@ -142,6 +151,7 @@ impl Gate {
                 validated,
                 armed,
                 reason: if armed { "armed".into() } else { why.join("; ") },
+                geometric,
             });
         }
         Ok(Gate {
@@ -154,6 +164,10 @@ impl Gate {
 
     pub fn armed(&self, rule: &str) -> bool {
         self.rows.iter().any(|r| r.id == rule && r.armed)
+    }
+
+    pub fn geometric(&self, rule: &str) -> bool {
+        self.rows.iter().any(|r| r.id == rule && r.geometric)
     }
 
     pub fn row(&self, rule: &str) -> Option<&RuleRow> {
