@@ -18,9 +18,19 @@ iogp-runtime = { git = "https://github.com/dhaneshkk/test1_logpeditor", rev = "e
 # `cameras` / `onvif` of vg360-server). rev = tamserve-boxes main after PR #12 (`colour = true` cameras).
 tamserve-boxes = { git = "https://github.com/dhaneshkk/tamserve-boxes", rev = "0650c99e081dd93e2c7f61b3f6801261914ab5db", default-features = false }
 openvino = { version = "0.11.1", features = ["runtime-linking"] }
+# from dhaneshkk/test_clifford: deck camera model + Rig Twin (vg360-geom), camera guard (vg360-guard, pure-Rust
+# vision), vesdb evidence (vg360-evidence). Apache-2.0, same author.
+vg360-geom = { git = "https://github.com/dhaneshkk/test_clifford", rev = "c86b860b5cb0cb98634c4af59559517bfe4fcda8" }
+vg360-guard = { git = "https://github.com/dhaneshkk/test_clifford", rev = "c86b860b5cb0cb98634c4af59559517bfe4fcda8" }
+vg360-vision = { git = "https://github.com/dhaneshkk/test_clifford", rev = "c86b860b5cb0cb98634c4af59559517bfe4fcda8" }
+vg360-evidence = { git = "https://github.com/dhaneshkk/test_clifford", rev = "c86b860b5cb0cb98634c4af59559517bfe4fcda8" }
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
 
+
+# dependencies (image, nalgebra, the pure-Rust vision of the camera guard) optimised even in debug/test builds
+[profile.dev.package."*"]
+opt-level = 2

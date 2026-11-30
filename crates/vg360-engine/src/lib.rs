@@ -9,11 +9,13 @@
 //! `LD_LIBRARY_PATH` or set `OPENVINO_INSTALL_DIR` (the pip wheel's `openvino/libs` works).
 pub mod camera;
 pub mod frame;
+pub mod guard;
 pub mod models;
 pub mod ov;
 
-pub use camera::{CameraPipeline, CameraResult, CameraSite};
+pub use camera::{deck_homography, CameraPipeline, CameraResult, CameraSite};
 pub use frame::{FramePipeline, FrameResult, Shared};
+pub use guard::{CompLimits, GuardCfg, GuardOut, Mode};
 pub use vg360_core;
 pub use vg360_core::bundle::Bundle;
 

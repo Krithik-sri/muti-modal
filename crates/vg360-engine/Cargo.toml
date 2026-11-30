@@ -11,6 +11,9 @@ serde.workspace = true
 serde_json.workspace = true
 openvino.workspace = true
 tamserve-boxes.workspace = true
+vg360-geom.workspace = true
+vg360-guard.workspace = true
+vg360-vision.workspace = true
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
