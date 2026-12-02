@@ -22,6 +22,17 @@
 //!   `max(0, xa0 - xb1, xb0 - xa1)`.
 //!
 //! A box jittered by `t` px on each coordinate moves `(u2, v2)` by at most `2t` each.
+//!
+//! **Reach** ([`DeckMap::with_reach`]). `vg360_geom::camera::Camera::ground` refuses a ray within 0.057° of
+//! the horizon (`-w_z < 1e-3 |w|`) or a deck point more than 500 m from the camera (`t |w| > 500`). For a
+//! ray that meets the deck, `t |w|` is the distance `D` from the camera centre to the deck point and
+//! `-w_z / |w| = h / D`, so both rules are one: refuse when `D > R = min(500 m, 1000 h)`, i.e. when the deck
+//! point lies outside the disc `(X - x0)^2 + (Y - y0)^2 <= R^2 - h^2` around the camera's foot. That is an
+//! exact integer test on the (floored) deck point, so [`DeckMap::ground2`] applies it with no float. For
+//! the certificates, [`DeckMap::range2`] also requires the four corners of the bounding box
+//! `[xmin, xmax] x [ymin, ymax]` to lie in the disc: every floored deck point of the jitter box lies in that
+//! bounding box (`corners_bound`), and a disc is convex, so no jittered foot point can fall outside the
+//! reach — the certificates stay sound with no new arithmetic fact beyond `corners_bound`.
 use crate::geometry::{IBox, Zone};
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +42,27 @@ pub struct DeckMap {
     pub nx: [i64; 3],
     pub ny: [i64; 3],
     pub w: [i64; 3],
+    /// Deck points farther than this from the camera are refused (see the module docs). None: no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach: Option<Reach>,
+}
+
+/// The disc of deck points close enough to the camera: centre = the camera's foot `(x0, y0)` and the
+/// horizontal radius `r`, all millimetres.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reach {
+    pub x0: i64,
+    pub y0: i64,
+    pub r: i64,
+}
+
+impl Reach {
+    /// The deck point (mm) is within reach (exact, no overflow).
+    pub fn holds(&self, x: i64, y: i64) -> bool {
+        let (dx, dy) = (x as i128 - self.x0 as i128, y as i128 - self.y0 as i128);
+        let r = self.r as i128;
+        dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)) <= r * r
+    }
 }
 
 pub type M3 = [[f64; 3]; 3];
@@ -52,7 +84,20 @@ impl DeckMap {
         }
         let k = (1u64 << 50) as f64 / m;
         let q = |a: [f64; 3]| a.map(|v| (v * k).round() as i64);
-        Some(DeckMap { nx: q(nx), ny: q(ny), w: q(w) })
+        Some(DeckMap { nx: q(nx), ny: q(ny), w: q(w), reach: None })
+    }
+
+    /// Refuse deck points the float camera model refuses (`Camera::ground`): rays within 0.057° of the
+    /// horizon or points more than 500 m away, for a camera `height_m` above the deck over `(x0_m, y0_m)`.
+    /// A non-finite or non-positive height leaves the map unchanged.
+    pub fn with_reach(mut self, x0_m: f64, y0_m: f64, height_m: f64) -> DeckMap {
+        if !(height_m.is_finite() && height_m > 0.0 && x0_m.is_finite() && y0_m.is_finite()) {
+            return self;
+        }
+        let d = (500.0f64).min(1000.0 * height_m);
+        let r = ((d * d - height_m * height_m).max(0.0).sqrt() * 1000.0).floor();
+        self.reach = Some(Reach { x0: (x0_m * 1000.0).round() as i64, y0: (y0_m * 1000.0).round() as i64, r: r as i64 });
+        self
     }
 
     #[inline]
@@ -60,13 +105,17 @@ impl DeckMap {
         c[0] as i128 * u2 as i128 + c[1] as i128 * v2 as i128 + c[2] as i128
     }
 
-    /// Deck point (mm) of a 2x-scale foot point; None at or above the horizon.
+    /// Deck point (mm) of a 2x-scale foot point; None at or above the horizon, or beyond the reach.
     pub fn ground2(&self, u2: i64, v2: i64) -> Option<(i64, i64)> {
         let w = Self::lin(&self.w, u2, v2);
         if w <= 0 {
             return None;
         }
-        Some((div_floor(Self::lin(&self.nx, u2, v2), w), div_floor(Self::lin(&self.ny, u2, v2), w)))
+        let p = (div_floor(Self::lin(&self.nx, u2, v2), w), div_floor(Self::lin(&self.ny, u2, v2), w));
+        match self.reach {
+            Some(r) if !r.holds(p.0, p.1) => None,
+            _ => Some(p),
+        }
     }
 
     /// The box's foot point on the deck (mm).
@@ -75,7 +124,8 @@ impl DeckMap {
     }
 
     /// `([xmin, xmax], [ymin, ymax])` of the deck point over all foot points within `r` (2x units) of
-    /// `(u2, v2)`: the extremes at the four corners. None if the box reaches the horizon.
+    /// `(u2, v2)`: the extremes at the four corners. None if the box reaches the horizon, or if the
+    /// bounding box of the extremes leaves the reach (then some foot point of the box might).
     pub fn range2(&self, u2: i64, v2: i64, r: i64) -> Option<([i64; 2], [i64; 2])> {
         let mut x = [i64::MAX, i64::MIN];
         let mut y = [i64::MAX, i64::MIN];
@@ -83,6 +133,11 @@ impl DeckMap {
             let (px, py) = self.ground2(u2 + du, v2 + dv)?;
             x = [x[0].min(px), x[1].max(px)];
             y = [y[0].min(py), y[1].max(py)];
+        }
+        if let Some(reach) = self.reach {
+            if ![(x[0], y[0]), (x[1], y[0]), (x[0], y[1]), (x[1], y[1])].iter().all(|&(a, b)| reach.holds(a, b)) {
+                return None;
+            }
         }
         Some((x, y))
     }
@@ -229,5 +284,48 @@ mod tests {
         }
         assert!(seen.0 > 0 && seen.1 > 0, "the test must see both outcomes: {seen:?}");
         assert!(certified > 100, "most decisions survive >= 1 px: {certified}");
+    }
+
+    /// Distance from the camera (10 m up over the origin) to the deck point of pixel (u, v), float model.
+    fn dist(g: &M3, u: f64, v: f64) -> Option<f64> {
+        let w = g[2][0] * u + g[2][1] * v + g[2][2];
+        (w > 0.0).then(|| {
+            let (x, y) = ((g[0][0] * u + g[0][1] * v + g[0][2]) / w, (g[1][0] * u + g[1][1] * v + g[1][2]) / w);
+            (x * x + y * y + 100.0).sqrt()
+        })
+    }
+
+    #[test]
+    fn reach_refuses_far_and_near_horizon_points_like_camera_ground() {
+        let g = cam_h();
+        let free = DeckMap::from_pixel_homography(&g).unwrap();
+        let m = free.clone().with_reach(0.0, 0.0, 10.0);
+        // the horizon is at v = 224 - 600 tan 35 deg = -196.1: just below it the deck point is ~1.4 km away
+        assert!(free.ground2(768, 2 * -190).is_some());
+        assert!(dist(&g, 384.0, -190.0).unwrap() > 500.0);
+        assert!(m.ground2(768, 2 * -190).is_none(), "beyond 500 m");
+        // the same answer as the float rule (D <= 500 m) away from the 1 mm boundary
+        for v in -196..448 {
+            let Some(d) = dist(&g, 384.0, v as f64) else { continue };
+            if (d - 500.0).abs() < 0.01 {
+                continue;
+            }
+            assert_eq!(m.ground2(768, 2 * v).is_some(), d <= 500.0, "v = {v}, {d} m");
+        }
+        // a low camera: the 0.057 deg horizon rule (D > 1000 h) is the tighter one
+        let low = DeckMap::from_pixel_homography(&g).unwrap().with_reach(0.0, 0.0, 0.2);
+        assert_eq!(low.reach.unwrap().r, ((200.0f64 * 200.0 - 0.04).sqrt() * 1000.0).floor() as i64);
+        // in-image boxes keep their certificates; a box reaching past the reach has none
+        let z = deck_zone("Z", "restricted-area", &[(-3000, 12000), (3000, 12000), (3000, 20000), (-3000, 20000)]).unwrap();
+        assert_eq!(cert_deck_in(&[370, 270, 398, 300], &z, &m), cert_deck_in(&[370, 270, 398, 300], &z, &free));
+        assert_eq!(cert_deck_in(&[370, -220, 398, -190], &z, &m), (false, -1));
+        // jitter boxes straddling the reach boundary are never certified
+        let vb = (-196..0).find(|&v| m.ground2(768, 2 * v).is_some()).unwrap();
+        assert!(m.range2(768, 2 * vb, 2).is_none());
+        // serialised maps without a reach still load
+        let js = serde_json::to_string(&free).unwrap();
+        assert!(!js.contains("reach"));
+        assert_eq!(serde_json::from_str::<DeckMap>(&js).unwrap(), free);
+        assert_eq!(serde_json::from_str::<DeckMap>(&serde_json::to_string(&m).unwrap()).unwrap(), m);
     }
 }
