@@ -39,14 +39,24 @@ pub fn project(p: &V3, k: &M3, r: &M3, c: &V3) -> (V2, f64) {
     (V2::new(uv[0] / uv[2], uv[1] / uv[2]), xc[2])
 }
 
-/// Pixel → point on the plane z = `z_plane`; None when the ray does not hit it in front of the camera.
+/// Farthest ground point `backproject_ground` returns (m along the ray), as test_clifford's
+/// `Camera::ground`: beyond it a pixel's deck position is meaningless.
+pub const GROUND_MAX_RANGE_M: f64 = 500.0;
+
+/// Pixel → point on the plane z = `z_plane` below the camera; None when the ray points at or above the
+/// horizon, is within ~0.057° of it (|w_z| < 1e-3 |w|), or meets the plane beyond
+/// [`GROUND_MAX_RANGE_M`] (the guards of test_clifford's `Camera::ground`).
 pub fn backproject_ground(uv: &V2, k: &M3, r: &M3, c: &V3, z_plane: f64) -> Option<V3> {
-    let ray = r.transpose() * (k.try_inverse()? * V3::new(uv[0], uv[1], 1.0));
-    let t = (z_plane - c[2]) / ray[2];
-    if !(t.is_finite() && t > 0.0) {
+    let w = r.transpose() * (k.try_inverse()? * V3::new(uv[0], uv[1], 1.0));
+    let wn = w.norm();
+    if !wn.is_finite() || w[2] >= -1e-9 || -w[2] < 1e-3 * wn {
         return None;
     }
-    Some(c + t * ray)
+    let t = (c[2] - z_plane) / -w[2];
+    if !(t.is_finite() && t > 0.0) || t * wn > GROUND_MAX_RANGE_M {
+        return None;
+    }
+    Some(c + t * w)
 }
 
 /// Plan metres (x, y, 1) on z = 0 → image pixels.
@@ -187,5 +197,30 @@ mod tests {
         assert!((q[0] / q[2] - 640.0).abs() < 1e-7 && (q[1] / q[2] - 500.0).abs() < 1e-7);
         let rv = rotvec_from_rot(&r);
         assert!((rot_from_rotvec(&rv) - r).abs().max() < 1e-12);
+    }
+
+    #[test]
+    fn ground_rejects_the_horizon_and_far_points_like_the_runtime_camera() {
+        // level camera 10 m up: image row v looks down by atan((v − cy)/f)
+        let cam = Cam { f: 1000.0, r: r_from_ypr(0.0, 0.0, 0.0), c: V3::new(0.0, 0.0, 10.0), size: (1280, 720) };
+        let rt = cam.to_runtime();
+        let row = |deg: f64| 360.0 + 1000.0 * deg.to_radians().tan();
+        for (deg, some) in [
+            (-5.0, false), // above the horizon
+            (0.0, false),  // on it
+            (0.03, false), // within 0.057° of it
+            (0.5, false),  // hits the deck ~1146 m out: beyond 500 m
+            (1.5, true),   // ~382 m
+            (30.0, true),
+        ] {
+            let g = cam.ground(&V2::new(640.0, row(deg)));
+            assert_eq!(g.is_some(), some, "{deg}°: {g:?}");
+            assert_eq!(rt.ground(640.0, row(deg)).is_some(), some, "runtime camera at {deg}°");
+            if let Some(p) = g {
+                assert!(p[2].abs() < 1e-9 && (p - cam.c).norm() <= GROUND_MAX_RANGE_M);
+            }
+        }
+        // a plane above the camera is never hit (the ray would have to point up)
+        assert!(backproject_ground(&V2::new(640.0, 100.0), &cam.k(), &cam.r, &cam.c, 20.0).is_none());
     }
 }

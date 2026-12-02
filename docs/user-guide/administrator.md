@@ -198,7 +198,8 @@ site**. Every camera with `twin_camera = "Cn"` then takes:
   `lift` → drop-zone; change this with `[twin_zone_nouns]`).
 
 Cameras calibrated with `vg360-calib` (see [Camera calibration](calibration.md)) use their measured camera
-model in place of the twin's, under the calibration lifecycle. The applied twin is saved to `<state>/twin.json` and re-applied at the next start. Each calibration change is
+model in place of the twin's, under the calibration lifecycle. `[calibration] dir` and `tamper_model` are
+relative to site.toml, like the other paths. The applied twin is saved to `<state>/twin.json` and re-applied at the next start. Each calibration change is
 written to the evidence log. FALL needs a deck-calibrated camera, because head height and tilt come from
 the camera model.
 
@@ -221,7 +222,14 @@ min_inliers = 60    # with at least 60 matched points
 Within the limits, a moved camera is **Compensated**: zones follow the measured shift, and the operator is
 asked to re-aim it. Beyond them, or when the view is blocked or lost, the camera is **Paused** with no
 analytics. Operators re-capture a reference only after a deliberate, approved re-aim (see the
-[Operator guide](operator.md#camera-guard-alarms-when-a-camera-is-moved)).
+[Operator guide](operator.md#camera-guard-alarms-when-a-camera-is-moved)). A stream with no frame for 10 s
+is reported as VIEW LOST at once and its analytics pause (`stream-stalled` in the evidence log).
+
+On a camera calibrated with `vg360-calib`, a compensated knock can still make its calibration INVALID: the
+calibration guard measures the move in metres on the deck, and above `tol_m` it mutes the camera's
+geometric alerts until a new calibration is proposed and confirmed (see
+[Camera calibration](calibration.md#the-calibration-guard)). Confirming a calibration re-captures the
+camera's guard reference at the confirmed pose.
 
 ## Evidence and audit
 

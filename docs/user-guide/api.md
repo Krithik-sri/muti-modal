@@ -19,6 +19,13 @@ Every request needs a credential:
 | `/api/live`, `/api/live/events`, `/api/live/<camera>/frame.jpg`, `/api/evidence/<incident>/snapshot.jpg` | GET | viewer and above (session) |
 | `/api/signals`, `/api/cameras/<camera>/reference` | POST | operator and above (session) |
 | `/api/twin` | GET / POST | viewer / engineer (session) |
+| `/api/calibration` | GET | viewer and above (session): per calibrated camera its lifecycle, whether the tamper monitor watches it, the last check, and the run's `ga_skipped` |
+| `/api/calibration/<camera>/propose`, `/api/calibration/<camera>/confirm` | POST | engineer (session) |
+
+`POST /api/twin` answers `400` with `{"ok": false, "error": "..."}` for a twin that does not parse (for
+example a zero-sided `res`, a `fov` or `pitch` out of range, bad `calibration_points`) or does not fit the
+site's cameras. Calibration actions that are refused (four eyes, NEEDS_REVIEW, a camera not watched, files
+changed since the proposal) answer `409` with the reason.
 
 Without a credential the API answers `401`, and with too low a role `403`, in OpenAI's error format:
 `{"error": {"message": "...", "type": "authentication_error" | "permission_error"}}`.

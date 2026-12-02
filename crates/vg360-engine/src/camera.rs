@@ -6,7 +6,7 @@
 //! fire/smoke tiles (round-robin) -> fusion -> routing -> iogp-runtime per camera.
 use crate::fall::{Falls, Pose as FallPose};
 use crate::frame::{PpeOut, Shared};
-use crate::guard::{apply, CamGuard, GuardCfg, GuardOut, Mode, I3};
+use crate::guard::{apply, to_reference, CamGuard, GuardCfg, GuardOut, Mode, I3};
 use crate::ov::{OvModel, Result};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -193,6 +193,15 @@ pub fn deck_homography(cam: &vg360_geom::camera::Camera, sx: f64, sy: f64) -> M3
     mul3(&m, &[[1.0 / sx, 0.0, 0.0], [0.0, 1.0 / sy, 0.0], [0.0, 0.0, 1.0]])
 }
 
+/// The integer deck map of a pinhole camera for frames `sx`, `sy` times its calibration resolution, with
+/// live pixels first mapped through `cur_to_ref` (the guard's compensation; identity when aligned). Feet
+/// the float model refuses (`Camera::ground`: within 0.057 deg of the horizon, or more than 500 m away)
+/// have no deck point ([`DeckMap::with_reach`]).
+pub fn deck_map(cam: &vg360_geom::camera::Camera, sx: f64, sy: f64, cur_to_ref: &M3) -> Option<DeckMap> {
+    DeckMap::from_pixel_homography(&mul3(&deck_homography(cam, sx, sy), cur_to_ref))
+        .map(|m| m.with_reach(cam.x0, cam.y0, cam.height_m))
+}
+
 pub struct CameraPipeline {
     tracker: BoxTracker<RegionDetector, String>,
     regions: Regions,
@@ -259,11 +268,29 @@ impl CameraPipeline {
         self.guard_cfg = Some(cfg);
     }
 
-    /// Re-capture a camera's guard reference from its next frames (after re-aiming it).
+    /// Re-capture a camera's guard reference from its next frames (after re-aiming it, or when its
+    /// calibration changed): deletes the saved `<state>/reference/<camera>.png`, resets the guard, and runs
+    /// the camera Aligned (identity) until the new reference is in. False: no guard for this camera yet
+    /// (guard off, or no frame seen); the first frames then capture a reference anyway.
     pub fn reset_reference(&mut self, camera: &str) -> bool {
         match self.guards.get_mut(camera) {
             Some(g) => {
                 g.reset_reference();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The camera's stream gave no frame for too long: its guard reports VIEW LOST at once and analytics
+    /// stay suspended until the guard confirms the view again. False: no guard for this camera.
+    pub fn stream_stalled(&mut self, camera: &str, t: f64) -> bool {
+        match self.guards.get_mut(camera) {
+            Some(g) => {
+                g.stream_stalled(t);
+                if let Some(st) = self.cams.get_mut(camera) {
+                    st.prev = None;
+                }
                 true
             }
             None => false,
@@ -330,8 +357,9 @@ impl CameraPipeline {
             None => None,
         };
         tm.insert("guard_ms", ms(t0));
-        if let Some(g) = guard.as_ref().filter(|g| g.mode == Mode::Paused) {
-            // no analytics on a view that is not the calibrated one; the runtime keeps its state
+        if let Some(g) = guard.as_ref().filter(|g| !g.analytics()) {
+            // no analytics on a view that is not (or not yet confirmed as) the calibrated one: paused, or
+            // suspended from the first bad guard tick; the runtime keeps its state
             tm.insert("total_ms", ms(t0));
             let g = g.clone();
             if let Some(st) = self.cams.get_mut(camera) {
@@ -471,8 +499,7 @@ impl CameraPipeline {
         let zones = match site.and_then(|s| s.camera.as_ref()) {
             Some((cam, (cw, ch))) => {
                 // calibrated: deck zones (mm); a compensated move composes the ground map with H^-1
-                let g = mul3(&deck_homography(cam, w as f64 / *cw as f64, h as f64 / *ch as f64), &cur_to_ref);
-                geometry.deck = DeckMap::from_pixel_homography(&g);
+                geometry.deck = deck_map(cam, w as f64 / *cw as f64, h as f64 / *ch as f64, &cur_to_ref);
                 site.map(|s| s.zones.clone()).unwrap_or_default()
             }
             None => {
@@ -507,15 +534,10 @@ impl CameraPipeline {
             let (sx, sy) = (w as f64 / *cw as f64, h as f64 / *ch as f64);
             let falls = self.falls.entry(camera.to_string()).or_default();
             for o in &persons {
-                // the box in the calibration view: through the guard's H^-1, then to calibration pixels
-                let cs = [(o.b[0], o.b[1]), (o.b[2], o.b[1]), (o.b[2], o.b[3]), (o.b[0], o.b[3])]
-                    .map(|(x, y)| apply(&cur_to_ref, x as f64, y as f64));
-                let bx = [
-                    cs.iter().map(|p| p.0).fold(f64::INFINITY, f64::min) / sx,
-                    cs.iter().map(|p| p.1).fold(f64::INFINITY, f64::min) / sy,
-                    cs.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max) / sx,
-                    cs.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max) / sy,
-                ];
+                // the box in the calibration view: through the guard's H^-1 (feet mapped, width kept, so a
+                // rotated view does not inflate it), then to calibration pixels
+                let r = to_reference(&cur_to_ref, o.b.map(|v| v as f64));
+                let bx = [r[0] / sx, r[1] / sy, r[2] / sx, r[3] / sy];
                 if let Some((_, head_z, tilt, _)) = vg360_scene::scene::box_geometry(cam, bx) {
                     poses.insert(o.id.clone(), falls.step(&o.id, t, head_z, tilt));
                 }

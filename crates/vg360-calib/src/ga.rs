@@ -39,69 +39,120 @@ pub struct Model {
     pub mounts: BTreeMap<String, Mount>,
 }
 
-fn pt(v: &Value) -> [f64; 2] {
-    [v[0].as_f64().unwrap_or(0.0), v[1].as_f64().unwrap_or(0.0)]
+/// A drawing point `[x, y]`; `what` names the field for the error (the notebook raises on a missing one
+/// instead of putting the point at the origin).
+fn pt(v: &Value, what: &str) -> Result<[f64; 2], String> {
+    match (v.as_array().map(|a| a.len()), v[0].as_f64(), v[1].as_f64()) {
+        (Some(2), Some(x), Some(y)) if x.is_finite() && y.is_finite() => Ok([x, y]),
+        _ => Err(format!("GA JSON: {what} must be a point [x, y] of two numbers, got {v}")),
+    }
+}
+
+fn num(v: &Value, what: &str) -> Result<f64, String> {
+    v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| format!("GA JSON: {what} must be a number, got {v}"))
+}
+
+/// An optional list: absent or null → empty; present but not a list → error.
+fn list<'a>(ga: &'a Value, key: &str) -> Result<&'a [Value], String> {
+    match &ga[key] {
+        Value::Null => Ok(&[]),
+        Value::Array(a) => Ok(a.as_slice()),
+        v => Err(format!("GA JSON: \"{key}\" must be a list, got {v}")),
+    }
 }
 
 impl Model {
     /// `ga_to_metric` with a given scale (m per drawing unit). Footprint corners add vertical edges.
+    /// Like the notebook, a missing point, `z_m`, `height_m`, `polygon`, `camera_id`, `mast_du` or
+    /// `image_size` is an error naming the item (never a silent default).
     pub fn from_ga(ga: &Value, scale: f64) -> Result<Model, String> {
         if ga["schema"].as_str().is_some_and(|s| s != "vg360.ga-deck/v1") {
             return Err(format!("GA JSON: schema {:?}, expected vg360.ga-deck/v1", ga["schema"]));
         }
         let m = |p: [f64; 2]| [p[0] * scale, p[1] * scale];
-        let outline = ga["outline"].as_array().ok_or("GA JSON: no outline")?.iter().map(|p| m(pt(p))).collect();
-        let mut lines: Vec<(V3, V3)> = ga["lines"]
+        let outline = ga["outline"]
             .as_array()
-            .map(|a| {
-                a.iter()
-                    .map(|l| {
-                        let (a, b, z) = (m(pt(&l["a"])), m(pt(&l["b"])), l["z_m"].as_f64().unwrap_or(0.0));
-                        (V3::new(a[0], a[1], z), V3::new(b[0], b[1], z))
-                    })
-                    .collect()
+            .ok_or("GA JSON: no outline")?
+            .iter()
+            .enumerate()
+            .map(|(i, p)| pt(p, &format!("outline[{i}]")).map(m))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut lines: Vec<(V3, V3)> = list(ga, "lines")?
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let a = m(pt(&l["a"], &format!("lines[{i}].a"))?);
+                let b = m(pt(&l["b"], &format!("lines[{i}].b"))?);
+                let z = num(&l["z_m"], &format!("lines[{i}].z_m"))?;
+                Ok((V3::new(a[0], a[1], z), V3::new(b[0], b[1], z)))
             })
-            .unwrap_or_default();
-        let footprints: Vec<Footprint> = ga["footprints"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .map(|f| Footprint {
-                        name: f["name"].as_str().unwrap_or("").into(),
-                        polygon: f["polygon"].as_array().map(|p| p.iter().map(|q| m(pt(q))).collect()).unwrap_or_default(),
-                        height_m: f["height_m"].as_f64().unwrap_or(2.0),
-                        base_m: f["elevated_from_m"].as_f64().unwrap_or(0.0),
-                        height_source: f["height_source"].as_str().unwrap_or("ga").into(),
-                    })
-                    .collect()
+            .collect::<Result<_, String>>()?;
+        let footprints: Vec<Footprint> = list(ga, "footprints")?
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let name = f["name"].as_str().ok_or_else(|| format!("GA JSON: footprints[{i}].name must be a string"))?;
+                let item = format!("footprints[{i}] ({name})");
+                let polygon = f["polygon"]
+                    .as_array()
+                    .ok_or_else(|| format!("GA JSON: {item}.polygon must be a list of points"))?
+                    .iter()
+                    .enumerate()
+                    .map(|(j, q)| pt(q, &format!("{item}.polygon[{j}]")).map(m))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let base_m = match &f["elevated_from_m"] {
+                    Value::Null => 0.0,
+                    v => num(v, &format!("{item}.elevated_from_m"))?,
+                };
+                let height_source = match &f["height_source"] {
+                    Value::Null => "ga".to_string(),
+                    v => v.as_str().ok_or_else(|| format!("GA JSON: {item}.height_source must be a string"))?.to_string(),
+                };
+                Ok(Footprint {
+                    name: name.into(),
+                    polygon,
+                    height_m: num(&f["height_m"], &format!("{item}.height_m"))?,
+                    base_m,
+                    height_source,
+                })
             })
-            .unwrap_or_default();
+            .collect::<Result<_, String>>()?;
         for f in &footprints {
             for p in &f.polygon {
                 lines.push((V3::new(p[0], p[1], f.base_m), V3::new(p[0], p[1], f.height_m)));
             }
         }
-        let mounts = ga["camera_mounts"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|mt| {
-                        Some((
-                            mt["camera_id"].as_str()?.to_string(),
-                            Mount {
-                                xy: m(pt(&mt["mast_du"])),
-                                height: mt["height_m"].as_f64(),
-                                size: (
-                                    mt["image_size"][0].as_u64().unwrap_or(0) as u32,
-                                    mt["image_size"][1].as_u64().unwrap_or(0) as u32,
-                                ),
-                                preset: mt["ptz_preset"].as_str().map(str::to_string),
-                            },
+        let mounts = list(ga, "camera_mounts")?
+            .iter()
+            .enumerate()
+            .map(|(i, mt)| {
+                let id =
+                    mt["camera_id"].as_str().ok_or_else(|| format!("GA JSON: camera_mounts[{i}].camera_id must be a string"))?;
+                let item = format!("camera_mounts[{i}] ({id})");
+                let size = match (mt["image_size"][0].as_u64(), mt["image_size"][1].as_u64()) {
+                    (Some(w), Some(h)) if w > 0 && h > 0 && w <= u32::MAX as u64 && h <= u32::MAX as u64 => (w as u32, h as u32),
+                    _ => {
+                        return Err(format!(
+                            "GA JSON: {item}.image_size must be [width, height] in pixels, got {}",
+                            mt["image_size"]
                         ))
-                    })
-                    .collect()
+                    }
+                };
+                let height = match &mt["height_m"] {
+                    Value::Null => None,
+                    v => Some(num(v, &format!("{item}.height_m"))?),
+                };
+                Ok((
+                    id.to_string(),
+                    Mount {
+                        xy: m(pt(&mt["mast_du"], &format!("{item}.mast_du"))?),
+                        height,
+                        size,
+                        preset: mt["ptz_preset"].as_str().map(str::to_string),
+                    },
+                ))
             })
-            .unwrap_or_default();
+            .collect::<Result<BTreeMap<_, _>, String>>()?;
         Ok(Model {
             site: ga["site"].as_str().unwrap_or("SITE").into(),
             deck: ga["deck"].as_str().unwrap_or("DECK").into(),
@@ -513,8 +564,19 @@ pub struct Refined {
     pub n_visible: usize,
 }
 
-/// `register_camera` from a tag solution: rotation (≤ 3° in practice), position and focal refined on the
-/// GA lines with priors around the tag pose (σ: 0.4 m in plan, 0.15 m in height, 5 % focal, 1° up).
+/// Box around the tag solution inside which `refine_on_ga` may move a camera (the notebook's
+/// `register_camera(init=...)` bounds): each rotation-vector component ±3°, the centre ±1.5 m per
+/// axis, log-focal ±0.15.
+pub const REFINE_ROT_DEG: f64 = 3.0;
+pub const REFINE_POS_M: f64 = 1.5;
+pub const REFINE_LOG_F: f64 = 0.15;
+/// Robust-scale stages (px) of `refine_on_ga`: the notebook's coarse 10 → 4 hypothesis fit, then 2 and
+/// the fine 3 → 1.5 → 1.
+pub const REFINE_STAGES: [f64; 6] = [10.0, 4.0, 2.0, 3.0, 1.5, 1.0];
+
+/// `register_camera` from a tag solution: rotation, position and focal refined on the GA lines with
+/// priors around the tag pose (σ: 0.4 m in plan, 0.15 m in height, 5 % focal, 1° up), bounded to
+/// [`REFINE_ROT_DEG`], [`REFINE_POS_M`], [`REFINE_LOG_F`] around it, in the stages [`REFINE_STAGES`].
 pub fn refine_on_ga(cam0: &Cam, lines: &[Seg], model: &Model) -> Refined {
     let smp = sample_model_lines(&model.lines, 0.3);
     let field = LineField::new(lines, cam0.size);
@@ -528,8 +590,13 @@ pub fn refine_on_ga(cam0: &Cam, lines: &[Seg], model: &Model) -> Refined {
     };
     let n = smp.p.len();
     let mut x = vec![0.0, 0.0, 0.0, cam0.c[0], cam0.c[1], cam0.c[2], cam0.f.ln()];
+    let rb = REFINE_ROT_DEG.to_radians();
+    let lo: Vec<f64> =
+        [-rb, -rb, -rb].into_iter().chain(x[3..6].iter().map(|v| v - REFINE_POS_M)).chain([x[6] - REFINE_LOG_F]).collect();
+    let hi: Vec<f64> =
+        [rb, rb, rb].into_iter().chain(x[3..6].iter().map(|v| v + REFINE_POS_M)).chain([x[6] + REFINE_LOG_F]).collect();
     let mut occ = occluded(&model.footprints, &smp.p, &cam0.c);
-    for fs in [2.0, 3.0, 1.5, 1.0] {
+    for fs in REFINE_STAGES {
         occ = occluded(&model.footprints, &smp.p, &V3::new(x[3], x[4], x[5]));
         let k = fs * (n as f64).sqrt() / 4.0;
         let f = |xx: &[f64]| -> Vec<f64> {
@@ -546,7 +613,7 @@ pub fn refine_on_ga(cam0: &Cam, lines: &[Seg], model: &Model) -> Refined {
             }
             r
         };
-        x = lm::minimize(&f, &x, n, &lm::Opts { f_scale: fs, max_iter: 40, tol: 1e-9 }).x;
+        x = lm::minimize_bounded(&f, &x, n, &lm::Opts { f_scale: fs, max_iter: 40, tol: 1e-9 }, &lo, &hi).x;
     }
     let cam = pose(&x);
     let mut r = Vec::with_capacity(n);
@@ -581,7 +648,7 @@ mod tests {
         draw_line(&mut m, w, h, (2, 5), (17, 5));
         let d = edt(&m, w, h);
         assert_eq!(d[5 * w + 10], 0.0);
-        assert!((d[0 * w + 10] - 5.0).abs() < 1e-6);
+        assert!((d[10] - 5.0).abs() < 1e-6); // row 0
         assert!((d[5 * w + 19] - 2.0).abs() < 1e-6);
         let poly = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]];
         let c = V3::new(-5.0, 1.0, 1.0);
@@ -590,5 +657,109 @@ mod tests {
         assert!(!segment_prism_hit(&c, &V3::new(5.0, 4.0, 1.0), &poly, 0.0, 3.0));
         let (a, r, b) = umeyama_2d(&[[0.0, 0.0], [1.0, 0.0], [0.0, 2.0]], &[[1.0, 1.0], [1.0, 3.0], [-3.0, 1.0]]);
         assert!((a - 2.0).abs() < 1e-9 && (r[(1, 0)] - 1.0).abs() < 1e-9 && (b - V2::new(1.0, 1.0)).norm() < 1e-9);
+    }
+
+    fn ga_doc() -> Value {
+        serde_json::json!({
+            "schema": "vg360.ga-deck/v1",
+            "outline": [[0, 0], [40, 0], [40, 20], [0, 20]],
+            "lines": [{"a": [0, 5], "b": [40, 5], "z_m": 0.0}],
+            "footprints": [{"name": "mud tank", "polygon": [[5, 5], [8, 5], [8, 8], [5, 8]], "height_m": 3.0}],
+            "camera_mounts": [{"camera_id": "cam1", "mast_du": [1, 1], "image_size": [1280, 720], "height_m": 9.0}],
+        })
+    }
+
+    #[test]
+    fn missing_ga_fields_are_errors_naming_the_item() {
+        let m = Model::from_ga(&ga_doc(), 0.5).unwrap();
+        assert_eq!(m.footprints[0].height_source, "ga");
+        assert_eq!(m.mounts["cam1"].xy, [0.5, 0.5]);
+        assert_eq!(m.mounts["cam1"].size, (1280, 720));
+        type Case = (&'static str, fn(&mut Value), &'static str);
+        let cases: [Case; 9] = [
+            ("outline point", |g| g["outline"][2] = serde_json::json!([40]), "outline[2]"),
+            ("line end", |g| g["lines"][0].as_object_mut().unwrap().remove("b").map(|_| ()).unwrap(), "lines[0].b"),
+            ("line z", |g| g["lines"][0].as_object_mut().unwrap().remove("z_m").map(|_| ()).unwrap(), "lines[0].z_m"),
+            (
+                "footprint height",
+                |g| g["footprints"][0].as_object_mut().unwrap().remove("height_m").map(|_| ()).unwrap(),
+                "footprints[0] (mud tank).height_m",
+            ),
+            ("footprint corner", |g| g["footprints"][0]["polygon"][1] = Value::Null, "footprints[0] (mud tank).polygon[1]"),
+            (
+                "footprint polygon",
+                |g| g["footprints"][0].as_object_mut().unwrap().remove("polygon").map(|_| ()).unwrap(),
+                "footprints[0] (mud tank).polygon",
+            ),
+            (
+                "mast",
+                |g| g["camera_mounts"][0].as_object_mut().unwrap().remove("mast_du").map(|_| ()).unwrap(),
+                "camera_mounts[0] (cam1).mast_du",
+            ),
+            (
+                "image size",
+                |g| g["camera_mounts"][0]["image_size"] = serde_json::json!([1280]),
+                "camera_mounts[0] (cam1).image_size",
+            ),
+            (
+                "camera id",
+                |g| g["camera_mounts"][0].as_object_mut().unwrap().remove("camera_id").map(|_| ()).unwrap(),
+                "camera_mounts[0].camera_id",
+            ),
+        ];
+        for (what, edit, name) in cases {
+            let mut g = ga_doc();
+            edit(&mut g);
+            let e = Model::from_ga(&g, 1.0).expect_err(what);
+            assert!(e.contains(name), "{what}: {e}");
+        }
+        // optional lists may be absent (tags-only GA)
+        let mut g = ga_doc();
+        for k in ["lines", "footprints", "camera_mounts"] {
+            g.as_object_mut().unwrap().remove(k);
+        }
+        let m = Model::from_ga(&g, 1.0).unwrap();
+        assert!(m.lines.is_empty() && m.mounts.is_empty());
+    }
+
+    #[test]
+    fn ga_refinement_stays_inside_its_box_around_the_tag_solution() {
+        assert_eq!(&REFINE_STAGES[..2], &[10.0, 4.0], "the notebook's coarse stages come first");
+        // deck grid seen by a camera; the "tag solution" is 3 m and 6° off, so the GA lines pull the
+        // camera further than the box allows
+        let mut lines = vec![];
+        for i in 0..9 {
+            let t = 2.5 * i as f64;
+            lines.push((V3::new(t, 0.0, 0.0), V3::new(t, 20.0, 0.0)));
+            lines.push((V3::new(0.0, t, 0.0), V3::new(20.0, t, 0.0)));
+        }
+        let model = Model {
+            site: "S".into(),
+            deck: "D".into(),
+            scale_m_per_du: 1.0,
+            outline: vec![[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]],
+            lines: lines.clone(),
+            footprints: vec![],
+            mounts: BTreeMap::new(),
+        };
+        let truth = Cam { f: 300.0, r: crate::geom::r_from_ypr(0.8, 0.6, 0.0), c: V3::new(-4.0, -4.0, 9.0), size: (320, 240) };
+        let segs: Vec<Seg> = lines
+            .iter()
+            .map(|(a, b)| {
+                let (pa, pb) = (truth.project(a).0, truth.project(b).0);
+                [pa[0], pa[1], pb[0], pb[1]]
+            })
+            .collect();
+        let cam0 = Cam {
+            r: crate::geom::r_from_ypr(0.8 + 6f64.to_radians(), 0.6, 0.0),
+            c: truth.c + V3::new(3.0, 0.0, 0.0),
+            ..truth.clone()
+        };
+        let rf = refine_on_ga(&cam0, &segs, &model);
+        let d = rf.cam.c - cam0.c;
+        assert!(d.iter().all(|v| v.abs() <= REFINE_POS_M + 1e-9), "moved {d:?}");
+        let rv = crate::geom::rotvec_from_rot(&(rf.cam.r * cam0.r.transpose()));
+        assert!(rv.iter().all(|v| v.abs() <= REFINE_ROT_DEG.to_radians() + 1e-9), "rotated {rv:?}");
+        assert!((rf.cam.f / cam0.f).ln().abs() <= REFINE_LOG_F + 1e-9);
     }
 }

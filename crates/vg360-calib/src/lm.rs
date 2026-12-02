@@ -33,8 +33,26 @@ fn cost(r: &[f64], n_robust: usize, c: f64) -> f64 {
 }
 
 pub fn minimize(f: &dyn Fn(&[f64]) -> Vec<f64>, x0: &[f64], n_robust: usize, o: &Opts) -> Result {
+    let inf = vec![f64::INFINITY; x0.len()];
+    let neg: Vec<f64> = inf.iter().map(|v| -v).collect();
+    minimize_bounded(f, x0, n_robust, o, &neg, &inf)
+}
+
+/// [`minimize`] with box constraints `lo ≤ x ≤ hi` (the notebook's `least_squares(..., bounds=(lo, hi))`):
+/// projected Levenberg–Marquardt. The start is clamped into the box; variables sitting on a bound whose
+/// descent direction points out of the box are held fixed for that step (active set), the others take
+/// the LM step, and the trial point is projected back onto the box. The Jacobian's finite difference
+/// steps inwards at an upper bound, so the residuals are only evaluated inside the box.
+pub fn minimize_bounded(f: &dyn Fn(&[f64]) -> Vec<f64>, x0: &[f64], n_robust: usize, o: &Opts, lo: &[f64], hi: &[f64]) -> Result {
     let n = x0.len();
+    assert!(lo.len() == n && hi.len() == n, "bounds must have one entry per parameter");
+    let clamp = |x: &mut [f64]| {
+        for k in 0..n {
+            x[k] = x[k].max(lo[k]).min(hi[k]);
+        }
+    };
     let mut x = x0.to_vec();
+    clamp(&mut x);
     let mut r = f(&x);
     let mut c0 = cost(&r, n_robust, o.f_scale);
     let mut lambda = 1e-3;
@@ -42,10 +60,13 @@ pub fn minimize(f: &dyn Fn(&[f64]) -> Vec<f64>, x0: &[f64], n_robust: usize, o: 
     while it < o.max_iter {
         it += 1;
         let m = r.len();
-        // numerical Jacobian (forward differences)
+        // numerical Jacobian (forward differences; backwards where a forward step would leave the box)
         let mut j = DMatrix::<f64>::zeros(m, n);
         for k in 0..n {
-            let h = 1e-6 * x[k].abs().max(1.0);
+            let mut h = 1e-6 * x[k].abs().max(1.0);
+            if x[k] + h > hi[k] {
+                h = -h;
+            }
             let mut xp = x.clone();
             xp[k] += h;
             let rp = f(&xp);
@@ -76,6 +97,18 @@ pub fn minimize(f: &dyn Fn(&[f64]) -> Vec<f64>, x0: &[f64], n_robust: usize, o: 
                 jtj[(a, b)] = jtj[(b, a)];
             }
         }
+        // active set: on a bound with the gradient pushing outwards (descent −jtr points out of the box)
+        let fixed: Vec<bool> = (0..n).map(|k| (x[k] <= lo[k] && jtr[k] > 0.0) || (x[k] >= hi[k] && jtr[k] < 0.0)).collect();
+        if fixed.iter().any(|v| *v) {
+            for k in (0..n).filter(|k| fixed[*k]) {
+                for b in 0..n {
+                    jtj[(k, b)] = 0.0;
+                    jtj[(b, k)] = 0.0;
+                }
+                jtj[(k, k)] = 1.0;
+                jtr[k] = 0.0;
+            }
+        }
         let mut improved = false;
         for _ in 0..12 {
             let mut a = jtj.clone();
@@ -87,7 +120,9 @@ pub fn minimize(f: &dyn Fn(&[f64]) -> Vec<f64>, x0: &[f64], n_robust: usize, o: 
                 continue;
             };
             let dx = chol.solve(&(-&jtr));
-            let xn: Vec<f64> = x.iter().zip(dx.iter()).map(|(a, b)| a + b).collect();
+            let mut xn: Vec<f64> = x.iter().zip(dx.iter()).map(|(a, b)| a + b).collect();
+            clamp(&mut xn);
+            let dx = DVector::from_iterator(n, xn.iter().zip(&x).map(|(a, b)| a - b));
             let rn = f(&xn);
             let cn = cost(&rn, n_robust, o.f_scale);
             if cn.is_finite() && cn < c0 {
@@ -122,5 +157,18 @@ mod tests {
         let f = |p: &[f64]| xs.iter().zip(&ys).map(|(x, y)| p[0] * x + p[1] - y).collect::<Vec<_>>();
         let r = minimize(&f, &[0.0, 0.0], 30, &Opts::default());
         assert!((r.x[0] - 2.0).abs() < 0.05 && (r.x[1] - 1.0).abs() < 0.3, "{:?}", r.x);
+    }
+
+    #[test]
+    fn box_constraints_hold_and_free_variables_still_converge() {
+        // minimum at (3, −2); x0 is boxed to ≤ 1, x1 is free: the result is (1, −2)
+        let f = |p: &[f64]| vec![p[0] - 3.0, p[1] + 2.0, 0.1 * (p[0] - 3.0) * (p[1] + 2.0)];
+        let o = Opts::default();
+        let r = minimize_bounded(&f, &[5.0, 0.0], 0, &o, &[-1.0, f64::NEG_INFINITY], &[1.0, f64::INFINITY]);
+        assert!(r.x[0] <= 1.0 && (r.x[0] - 1.0).abs() < 1e-9, "{:?}", r.x);
+        assert!((r.x[1] + 2.0).abs() < 1e-6, "{:?}", r.x);
+        // an interior optimum is unaffected by the box
+        let r = minimize_bounded(&f, &[0.0, 0.0], 0, &o, &[-10.0, -10.0], &[10.0, 10.0]);
+        assert!((r.x[0] - 3.0).abs() < 1e-6 && (r.x[1] + 2.0).abs() < 1e-6, "{:?}", r.x);
     }
 }

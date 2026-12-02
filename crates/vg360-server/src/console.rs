@@ -406,10 +406,11 @@ pub fn calibration(app: &App, who: &Identity) -> String {
         return shell(app, who, "/calibration", b);
     };
     let eng = who.can(Role::Engineer);
-    let st = &cal.site;
+    let st = crate::lk(&cal.site).clone();
+    let ga_skipped = crate::lk(&cal.report)["ga_skipped"].as_str().map(str::to_string);
     let mut b = format!(
         r#"<h1>Calibration <small>{} {}</small></h1>
-<p class="note">Each camera was calibrated by <code>vg360-calib</code> from its snapshots, the AprilTags (metric scale, links between cameras) and the GA drawing. A calibration is <b>PROPOSED</b> until an engineer checks its overlay and <b>confirms</b> it; until then, and whenever the camera has moved (<b>INVALID</b>), the camera's geometric alerts (zones, distances) are recorded but not sounded. Only a new proposal followed by a confirmation clears INVALID (Lean <code>only_confirm_clears_invalid</code>). Tamper monitor: {}.</p>
+<p class="note">Each camera was calibrated by <code>vg360-calib</code> from its snapshots, the AprilTags (metric scale, links between cameras) and the GA drawing. A calibration is <b>PROPOSED</b> until an engineer checks its overlay and <b>confirms</b> it; until then, and whenever the camera has moved (<b>INVALID</b>), the camera's geometric alerts (zones, distances) are recorded but not sounded. Only a new proposal followed by a confirmation clears INVALID (Lean <code>only_confirm_clears_invalid</code>). <b>Propose again</b> re-reads the camera's record, reference and overlay from vg360-calib's output; a confirmation must be by another engineer, is refused if those files changed since the proposal, for a calibration that needs review, or for a camera the tamper monitor does not watch, and re-captures the camera guard's reference at the confirmed pose. Tamper monitor: {}.</p>
 <section class="kpis"><div class="kpi"><b>{:.1} %</b><span>deck covered</span><em>{} m² walkable</em></div><div class="kpi"><b>{:.1} %</b><span>seen by 2+ cameras</span><em>overlaps</em></div><div class="kpi"><b>{}</b><span>blind spots</span><em>largest {} m²</em></div></section>"#,
         esc(st["site"].as_str().unwrap_or("")),
         esc(st["deck"].as_str().unwrap_or("")),
@@ -420,13 +421,19 @@ pub fn calibration(app: &App, who: &Identity) -> String {
         st["blind_spots"].as_array().map(|a| a.len()).unwrap_or(0),
         st["blind_spots"][0]["area_m2"]
     );
-    for (name, c) in cal.cameras.lock().unwrap().iter() {
+    if let Some(why) = ga_skipped {
+        let _ = write!(b, r#"<div class="banner warn">vg360-calib: {}</div>"#, esc(&why));
+    }
+    for (name, c) in cal.cams().iter() {
         let q = &c.record["calibration"]["quality"];
         let lc = c.p.lifecycle;
         let state = lc.map(|l| l.state.label()).unwrap_or("INVALID");
-        let pending = lc.is_some_and(|l| l.pending);
-        let label = if c.record["calibration"]["state"] == "NEEDS_REVIEW" {
+        let review = c.record["calibration"]["state"] == "NEEDS_REVIEW";
+        let pending = !review && lc.is_some_and(|l| l.pending);
+        let label = if review {
             ("bad", "NEEDS REVIEW".to_string())
+        } else if c.unmonitored.is_some() {
+            ("bad", "NOT WATCHED · no tamper reference".to_string())
         } else if state == "INVALID" && !pending {
             ("bad", "INVALID".into())
         } else if c.p.confirmed_by.is_some() && state != "INVALID" {
@@ -470,21 +477,27 @@ pub fn calibration(app: &App, who: &Identity) -> String {
                     }
                 )
             })
-            .unwrap_or_else(|| "no check yet".into());
+            .unwrap_or_else(|| match &c.unmonitored {
+                Some(why) => format!("<b>not watched</b>: {}", esc(why)),
+                None => "no check yet".into(),
+            });
         let buttons = if eng {
             let mut x = String::new();
-            if pending {
+            // Confirm only for a pending proposal of a record that does not need review, on a watched camera
+            if pending && c.unmonitored.is_none() {
                 let _ = write!(
                     x,
                     r#"<form method="post" action="/api/calibration/{0}/confirm" style="display:inline"><button title="I checked the overlay: green GA lines lie on the deck lines">Confirm calibration</button></form> "#,
                     esc(name)
                 );
             }
-            let _ = write!(
-                x,
-                r#"<form method="post" action="/api/calibration/{0}/propose" style="display:inline"><button title="after re-running vg360-calib, or after the camera was put back">Propose again</button></form>"#,
-                esc(name)
-            );
+            if !review {
+                let _ = write!(
+                    x,
+                    r#"<form method="post" action="/api/calibration/{0}/propose" style="display:inline"><button title="re-reads vg360-calib's output: after re-running it, or after the camera was put back">Propose again</button></form>"#,
+                    esc(name)
+                );
+            }
             x
         } else {
             String::new()

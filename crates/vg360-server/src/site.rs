@@ -95,7 +95,9 @@ impl Default for Http {
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct CalibrationSection {
+    /// vg360-calib's output directory; relative to site.toml
     pub dir: PathBuf,
+    /// the notebook's tamper_model.json; relative to site.toml
     pub tamper_model: Option<PathBuf>,
     #[serde(default = "one")]
     pub every_s: f64,
@@ -269,6 +271,10 @@ pub fn load(path: &Path) -> Result<(SiteCfg, Vec<Camera>, Vec<(String, CameraSit
     if let Some(e) = &mut cfg.evidence {
         e.spool = e.spool.as_ref().map(|p| rel(p));
     }
+    if let Some(c) = &mut cfg.calibration {
+        c.dir = rel(&c.dir);
+        c.tamper_model = c.tamper_model.as_ref().map(|p| rel(p));
+    }
     if !(cfg.fps.is_finite() && cfg.fps > 0.0) {
         return Err("fps must be more than 0".into());
     }
@@ -397,6 +403,9 @@ pub fn vesdb(cfg: &SiteCfg) -> Result<Option<vg360_evidence::Vesdb>, String> {
     }
 }
 
+/// Seconds without a frame from a camera after which its stream counts as stalled (the guard's TICK_GAP).
+const STALL_S: f64 = 10.0;
+
 /// Read every camera and run each one's newest frame through the engine, `fps` times a second, until
 /// the process ends. Runs on its own thread; the HTTP API shares the engine through its lock.
 pub fn run(cfg: &SiteCfg, cams: Vec<Camera>, app: crate::AppRef) -> Result<std::thread::JoinHandle<()>, String> {
@@ -426,6 +435,11 @@ pub fn run(cfg: &SiteCfg, cams: Vec<Camera>, app: crate::AppRef) -> Result<std::
         .name("vg360 cameras".into())
         .spawn(move || {
             let mut last: Vec<Option<Instant>> = vec![None; sources.len()];
+            // when each camera last gave the engine a frame, and whether its current silence was reported
+            let mut fed: Vec<Option<Instant>> = vec![None; sources.len()];
+            let mut stalled: Vec<bool> = vec![false; sources.len()];
+            // a slow configured rate must not read as a stall
+            let stall_after = Duration::from_secs_f64(STALL_S.max(3.0 * period.as_secs_f64()));
             let mut warned: HashSet<String> = HashSet::new();
             let mut recent: BTreeMap<String, std::collections::VecDeque<Value>> = BTreeMap::new();
             let mut rung = 0;
@@ -438,6 +452,16 @@ pub fn run(cfg: &SiteCfg, cams: Vec<Camera>, app: crate::AppRef) -> Result<std::
                     let due = last[i].is_none_or(|t| t.elapsed() >= period);
                     let frame = if due { s.take() } else { None };
                     let Some(f) = frame else {
+                        // no frame for longer than STALL_S: the guard reports VIEW LOST at once and analytics
+                        // stay suspended until it confirms the view again (once per stall)
+                        if !stalled[i] && fed[i].is_some_and(|t| t.elapsed() > stall_after) {
+                            stalled[i] = true;
+                            let t = crate::now();
+                            if app.engine.lock().unwrap().camera.stream_stalled(&name, t) {
+                                app.evidence.camera_event(&name, "stream-stalled", json!({"t": t, "no_frame_s": STALL_S}));
+                            }
+                            eprintln!("{}: no frame for {STALL_S} s: stream stalled", s.camera.label());
+                        }
                         app.status
                             .lock()
                             .unwrap()
@@ -455,8 +479,16 @@ pub fn run(cfg: &SiteCfg, cams: Vec<Camera>, app: crate::AppRef) -> Result<std::
                         }
                         continue;
                     };
+                    fed[i] = Some(Instant::now());
+                    stalled[i] = false;
                     let t = crate::now();
-                    let entry = match crate::process(&app, &Rgb { w: f.width, h: f.height, data: rgb }, &name, t) {
+                    let entry = match crate::process(
+                        &app,
+                        &Rgb { w: f.width, h: f.height, data: rgb },
+                        &name,
+                        t,
+                        crate::FrameSource::Stream,
+                    ) {
                         Ok(v) => {
                             let r = recent.entry(name.clone()).or_default();
                             for e in v["runtime_events"].as_array().into_iter().flatten() {

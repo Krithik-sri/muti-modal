@@ -222,8 +222,11 @@ pub struct CamInfo {
 }
 
 impl CamInfo {
+    /// Horizontal directions only, tested like the notebook on the *raw* VP direction K⁻¹ vp: the
+    /// `dir` of a `VpCamera` hdir is already orthogonalised against up, so testing it would keep every
+    /// oblique (e.g. sloping stair or crane) VP.
     pub fn from_vp(v: &VpCamera, size: (u32, u32)) -> CamInfo {
-        let hd = v.hdirs.iter().filter(|h| h.dir.dot(&v.up).abs() < 0.5).cloned().collect();
+        let hd = v.hdirs.iter().filter(|h| h.raw_dir(&v.k).dot(&v.up).abs() < 0.5).cloned().collect();
         CamInfo { size, f_vp: v.f, up_c: Some(v.up), hdirs: hd }
     }
     fn k(&self, f: f64) -> M3 {
@@ -586,6 +589,37 @@ pub fn choose_holdout(obs: &Obs, meta: &BTreeMap<u32, TagMeta>, frac: f64, seed:
 mod tests {
     use super::*;
     use crate::geom::r_from_ypr;
+
+    #[test]
+    fn oblique_vanishing_points_are_not_taken_as_deck_axes() {
+        use crate::vp::{HDir, VpCamera};
+        let (f, size) = (1000.0, (1280u32, 720u32));
+        let k = k_matrix(f, 1280.0, 720.0);
+        let up = V3::new(0.0, -1.0, 0.0); // level camera
+        let hdir = |d: V3, support: f64| {
+            let vp = k * d; // a finite VP of camera direction d
+            let o = d - d.dot(&up) * up;
+            HDir { dir: o.normalize(), vp, support }
+        };
+        // a deck axis, and a stair stringer sloping 60° up (raw |d·up| = 0.87)
+        let deck = hdir(V3::new(0.3, 0.0, 1.0).normalize(), 0.3);
+        let stair = hdir(V3::new(-0.5 * 60f64.to_radians().cos(), -60f64.to_radians().sin(), 0.5).normalize(), 0.2);
+        assert!(stair.dir.dot(&up).abs() < 1e-12, "the orthogonalised direction is horizontal by construction");
+        let v = VpCamera {
+            k,
+            f,
+            f_spread: f64::NAN,
+            up,
+            hdirs: vec![deck, stair],
+            vertical: true,
+            roll_deg: 0.0,
+            pitch_deg: 0.0,
+            vps: vec![],
+        };
+        let ci = CamInfo::from_vp(&v, size);
+        assert_eq!(ci.hdirs.len(), 1);
+        assert!((ci.hdirs[0].support - 0.3).abs() < 1e-12);
+    }
 
     #[test]
     fn ippe_recovers_a_tag_pose() {

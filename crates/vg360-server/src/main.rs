@@ -110,14 +110,15 @@ impl App {
         eprintln!("rule gate ({}): {} of {} armed {:?}", gate.mode.label(), armed.len(), gate.rows.len(), armed);
         eprintln!("access: {}", security.describe());
         if let Some(c) = &calib {
-            for (name, cc) in c.cameras.lock().unwrap().iter() {
+            for (name, cc) in c.cams().iter() {
                 let lc = cc.p.lifecycle.map(|l| format!("{} pending={}", l.state.label(), l.pending)).unwrap_or_default();
                 eprintln!(
                     "calibration {name} <- {} ({}): {lc}, confirmed by {:?}",
                     cc.id, cc.record["calibration"]["state"], cc.p.confirmed_by
                 );
                 evidence.camera_event(name, "calibration-loaded", json!({"calibration": cc.id, "record_sha256": cc.p.record_sha256,
-                    "state": cc.record["calibration"]["state"], "lifecycle": cc.p.lifecycle, "proposed_by": cc.p.proposed_by, "confirmed_by": cc.p.confirmed_by}));
+                    "state": cc.record["calibration"]["state"], "lifecycle": cc.p.lifecycle, "proposed_by": cc.p.proposed_by, "confirmed_by": cc.p.confirmed_by,
+                    "monitored": cc.unmonitored.is_none(), "unmonitored_reason": cc.unmonitored}));
             }
         }
         Arc::new(App {
@@ -255,23 +256,43 @@ fn err(code: StatusCode, msg: impl Into<String>) -> Response {
     (code, Json(json!({"error": {"message": msg.into(), "type": "invalid_request_error"}}))).into_response()
 }
 
+/// Where a frame came from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FrameSource {
+    /// read by this process from the camera's own stream (site.rs)
+    Stream,
+    /// posted to `/v1/chat/completions` by a client
+    Api,
+}
+
+/// Whether a frame feeds the calibration tamper monitor: only frames the server read from a site camera's
+/// own stream. A client posting frames under a site camera's name (with any `t`) must not be able to hold
+/// off or fake its tamper checks; the monitor's clock is the server's in any case.
+pub(crate) fn feeds_tamper_monitor(app: &App, camera: &str, source: FrameSource) -> bool {
+    source == FrameSource::Stream || !lk(&app.site).cameras.iter().any(|c| c.name == camera)
+}
+
+/// Poison-tolerant lock.
+pub(crate) fn lk<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    calib::lk(m)
+}
+
 /// Analyse one picture and feed the console: live frame, alerts with snapshots and evidence, guard changes.
-pub(crate) fn process(app: &App, rgb: &Rgb, camera: &str, t: f64) -> Result<Value, String> {
+pub(crate) fn process(app: &App, rgb: &Rgb, camera: &str, t: f64, source: FrameSource) -> Result<Value, String> {
     let (v, frame) = app.engine.lock().unwrap().analyse(rgb, camera, t)?;
-    if let Some(cal) = &app.calib {
-        if let Some((chk, changed)) = cal.observe(camera, rgb, t) {
-            if let Some((from, to)) = changed {
-                let voided = from.pending && !to.pending;
-                app.evidence.camera_event(camera, "calibration-guard-state-changed",
-                    json!({"t": t, "from_state": from.state.label(), "to_state": to.state.label(), "proposal_voided": voided, "check": chk["check"]}));
-                eprintln!(
-                    "calibration guard {camera}: {} -> {}{} ({})",
-                    from.state.label(),
-                    to.state.label(),
-                    if voided { ", pending proposal voided" } else { "" },
-                    chk["check"]["alarm_class"]
-                );
-            }
+    if let Some(cal) = app.calib.as_ref().filter(|_| feeds_tamper_monitor(app, camera, source)) {
+        // the tamper monitor runs on server time, never the frame's `t`
+        if let Some((chk, Some((from, to)))) = cal.observe(camera, rgb) {
+            let voided = from.pending && !to.pending;
+            app.evidence.camera_event(camera, "calibration-guard-state-changed",
+                json!({"t": chk["t"], "frame_t": t, "from_state": from.state.label(), "to_state": to.state.label(), "proposal_voided": voided, "check": chk["check"]}));
+            eprintln!(
+                "calibration guard {camera}: {} -> {}{} ({})",
+                from.state.label(),
+                to.state.label(),
+                if voided { ", pending proposal voided" } else { "" },
+                chk["check"]["alarm_class"]
+            );
         }
     }
     app.live.frame(camera, &v, &frame);
@@ -328,7 +349,7 @@ async fn chat(axum::Extension(app): axum::Extension<AppRef>, Json(body): Json<Va
     let model = body["model"].as_str().map(str::to_string);
     let out = tokio::task::spawn_blocking(move || {
         let id = app.engine.lock().unwrap().model_id.clone();
-        process(&app, &rgb, &camera, t).map(|v| (v, id))
+        process(&app, &rgb, &camera, t, FrameSource::Api).map(|v| (v, id))
     })
     .await;
     match out {
@@ -426,17 +447,34 @@ async fn twin_get(axum::Extension(app): axum::Extension<AppRef>) -> Json<Value> 
     )
 }
 
-async fn twin_post(axum::Extension(app): axum::Extension<AppRef>, Json(v): Json<Value>) -> Json<Value> {
-    Json(apply_twin(&app, v, true).unwrap_or_else(|e| json!({"ok": false, "error": e})))
+async fn twin_post(
+    axum::Extension(app): axum::Extension<AppRef>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let r = match body {
+        Ok(Json(v)) => apply_twin(&app, v, true),
+        Err(e) => Err((StatusCode::BAD_REQUEST, format!("twin: {}", e.body_text()))),
+    };
+    twin_reply(r)
 }
 
-/// Apply a Rig Twin: deck models and deck zones for every camera linked to a twin camera.
-pub(crate) fn apply_twin(app: &App, v: Value, save: bool) -> Result<Value, String> {
+/// `POST /api/twin`'s answer: 200 `{ok: true, ...}`, or the error's status with `{ok: false, error}` (400
+/// for a twin that does not parse or does not fit the site, 500 when it could not be saved).
+fn twin_reply(r: Result<Value, (StatusCode, String)>) -> Response {
+    match r {
+        Ok(v) => Json(v).into_response(),
+        Err((code, e)) => (code, Json(json!({"ok": false, "error": e}))).into_response(),
+    }
+}
+
+/// Apply a Rig Twin: deck models and deck zones for every camera linked to a twin camera. Errors carry
+/// their HTTP status: 400 for the twin itself (strict parse, missing or fisheye cameras, bad zones).
+pub(crate) fn apply_twin(app: &App, v: Value, save: bool) -> Result<Value, (StatusCode, String)> {
     let (links, nouns) = {
-        let s = app.site.lock().unwrap();
+        let s = lk(&app.site);
         (s.cameras.iter().filter_map(|c| Some((c.name.clone(), c.twin_camera.clone()?))).collect::<Vec<_>>(), s.nouns.clone())
     };
-    let mut a = twin::apply(&v, &links, &nouns)?;
+    let mut a = twin::apply(&v, &links, &nouns).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     if let Some(cal) = &app.calib {
         for (name, site) in a.sites.iter_mut() {
             if let Some(c) = cal.runtime_camera(name) {
@@ -453,7 +491,7 @@ pub(crate) fn apply_twin(app: &App, v: Value, save: bool) -> Result<Value, Strin
     for (name, cal) in &a.calibrations {
         app.evidence.camera_event(name, "calibration-set", cal.clone());
     }
-    let mut s = app.site.lock().unwrap();
+    let mut s = lk(&app.site);
     for c in s.cameras.iter_mut() {
         if let Some((_, site)) = a.sites.iter().find(|(n, _)| n == &c.name) {
             c.calibrated = true;
@@ -465,7 +503,8 @@ pub(crate) fn apply_twin(app: &App, v: Value, save: bool) -> Result<Value, Strin
             if let Some(d) = p.parent() {
                 let _ = std::fs::create_dir_all(d);
             }
-            std::fs::write(p, serde_json::to_string_pretty(&v).unwrap()).map_err(|e| format!("{}: {e}", p.display()))?;
+            std::fs::write(p, serde_json::to_string_pretty(&v).unwrap_or_default())
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{}: {e}", p.display())))?;
         }
     }
     s.twin = Some(v);
@@ -501,18 +540,75 @@ async fn calib_action(
     axum::Extension(who): axum::Extension<auth::Identity>,
     axum::extract::Path((cam, action)): axum::extract::Path<(String, String)>,
 ) -> Response {
-    let Some(cal) = app.calib.as_ref() else { return err(StatusCode::NOT_FOUND, "no [calibration] on this site") };
-    let r = match action.as_str() {
-        "confirm" => cal.confirm(&cam, &who.name).map(|v| ("calibration-confirmed", v)),
-        "propose" => cal.propose(&cam, &who.name).map(|v| ("calibration-proposed", v)),
-        _ => return err(StatusCode::NOT_FOUND, "unknown action"),
-    };
+    if app.calib.is_none() {
+        return err(StatusCode::NOT_FOUND, "no [calibration] on this site");
+    }
+    // re-reads vg360-calib's files and decodes the reference image: off the async workers
+    let r = tokio::task::spawn_blocking(move || {
+        let r = match action.as_str() {
+            "confirm" => cal_confirm(&app, &cam, &who.name),
+            "propose" => cal_propose(&app, &cam, &who.name),
+            _ => return Err((StatusCode::NOT_FOUND, "unknown action".to_string())),
+        };
+        r.map_err(|e| (StatusCode::CONFLICT, e))
+    })
+    .await;
     match r {
-        Ok((ty, v)) => {
-            app.evidence.camera_event(&cam, ty, v);
-            axum::response::Redirect::to("/calibration").into_response()
+        Ok(Ok(())) => axum::response::Redirect::to("/calibration").into_response(),
+        Ok(Err((code, e))) => err(code, e),
+        Err(j) => err(StatusCode::INTERNAL_SERVER_ERROR, j.to_string()),
+    }
+}
+
+/// Propose a camera's calibration (re-read from vg360-calib's output). A calibration that changed on disk
+/// (a re-run) replaces the camera's model in the engine and re-captures its guard reference.
+fn cal_propose(app: &App, cam: &str, who: &str) -> Result<(), String> {
+    let cal = app.calib.as_ref().ok_or("no [calibration] on this site")?;
+    let (v, changed) = cal.propose(cam, who)?;
+    app.evidence.camera_event(cam, "calibration-proposed", v);
+    calibration_to_engine(app, cam, changed, "calibration re-proposed from a re-run of vg360-calib");
+    Ok(())
+}
+
+/// Confirm a camera's pending calibration: the engine gets its calibrated model again and its guard
+/// reference is re-captured at the confirmed pose (the old reference may show the camera before it moved).
+fn cal_confirm(app: &App, cam: &str, who: &str) -> Result<(), String> {
+    let cal = app.calib.as_ref().ok_or("no [calibration] on this site")?;
+    let v = cal.confirm(cam, who)?;
+    app.evidence.camera_event(cam, "calibration-confirmed", v);
+    calibration_to_engine(app, cam, true, "calibration confirmed");
+    Ok(())
+}
+
+/// Give the engine camera `cam` (the site camera linked to the calibration; same name in the engine) its
+/// calibrated model again: through the applied Rig Twin when it has a `twin_camera` (the calibrated model
+/// replaces the twin's), else as its own deck model. With `reset`, its guard reference is re-captured
+/// from the next frames.
+pub(crate) fn calibration_to_engine(app: &App, cam: &str, reset: bool, why: &str) {
+    let Some(cal) = app.calib.as_ref() else { return };
+    let (twin, linked) = {
+        let s = lk(&app.site);
+        (s.twin.clone(), s.cameras.iter().any(|c| c.name == cam && c.twin_camera.is_some()))
+    };
+    if linked {
+        if let Some(v) = twin {
+            if let Err((_, e)) = apply_twin(app, v, false) {
+                eprintln!("{cam}: re-applying the Rig Twin after a calibration change: {e}");
+            }
         }
-        Err(e) => err(StatusCode::CONFLICT, e),
+    } else if let Some(rc) = cal.runtime_camera(cam) {
+        lk(&app.engine).camera.set_site(cam, vg360_engine::CameraSite { zones: vec![], px_per_metre: None, camera: Some(rc) });
+    }
+    if reset {
+        let ok = lk(&app.engine).camera.reset_reference(cam);
+        app.evidence.camera_event(cam, "reference-reset", json!({"t": now(), "reason": why, "guard": ok}));
+    }
+}
+
+async fn calib_get(axum::Extension(app): axum::Extension<AppRef>) -> Response {
+    match app.calib.as_ref() {
+        Some(c) => Json(c.summary()).into_response(),
+        None => err(StatusCode::NOT_FOUND, "no [calibration] on this site"),
     }
 }
 
@@ -530,6 +626,7 @@ fn router(app: AppRef) -> Router {
         .route("/twin", page(console::twin))
         .route("/settings", page(console::settings))
         .route("/calibration", page(console::calibration))
+        .route("/api/calibration", get(calib_get))
         .route("/api/calibration/files/{name}", get(calib_file))
         .route("/api/calibration/{cam}/{action}", post(calib_action))
         .route("/app.css", get(|| async { asset("text/css", include_str!("../static/app.css")) }))
@@ -810,7 +907,7 @@ fn main() {
                     let v: Value =
                         serde_json::from_str(&std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?)
                             .map_err(|e| format!("{}: {e}", p.display()))?;
-                    let r = apply_twin(&app, v, false).map_err(|e| format!("{}: {e}", p.display()))?;
+                    let r = apply_twin(&app, v, false).map_err(|(_, e)| format!("{}: {e}", p.display()))?;
                     eprintln!("Rig Twin {}: {r}", p.display());
                 }
                 let _cams = site::run(&cfg, cams, app.clone())?;
@@ -844,5 +941,30 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("{e}");
         std::process::exit(2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `POST /api/twin` with a twin the strict parser refuses: 400 `{ok: false, error}`, not 200 or 500.
+    #[tokio::test]
+    async fn a_bad_twin_is_a_400_with_the_reason() {
+        let mut t: Value = serde_json::from_str(
+            &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/golden/rig_twin.json")).unwrap(),
+        )
+        .unwrap();
+        t["cameras"][0]["res"] = json!("0x720");
+        let id = t["cameras"][0]["id"].as_str().unwrap().to_string();
+        let e = twin::apply(&t, &[("site-cam".into(), id)], &twin::default_nouns()).err().unwrap();
+        let r = twin_reply(Err((StatusCode::BAD_REQUEST, e.clone())));
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v, json!({"ok": false, "error": e}));
+        assert!(e.contains("zero side"), "{e}");
+        let ok = twin_reply(Ok(json!({"ok": true})));
+        assert_eq!(ok.status(), StatusCode::OK);
     }
 }
