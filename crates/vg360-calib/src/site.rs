@@ -6,7 +6,10 @@ use crate::calibrate::{calibrate_with_tags, Frames, SiteResult};
 use crate::coverage::{coverage_raster, coverage_summary, round};
 use crate::ga::{align_ga_to_tags, refine_on_ga, transform_cam, Model};
 use crate::geom::{ground_homography, ypr_from_r, Cam, V2, V3};
-use crate::tags::{tag_corners_world, tag_world_axes, GateCfg, Mount, TagMeta, TagPose};
+use crate::tags::{
+    checkpoint_report, tag_corners_world, tag_quality_gate, tag_world_axes, CamStats, Checkpoint, GateCfg, Mount, TagMeta,
+    TagPose,
+};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -82,11 +85,14 @@ pub fn calibrate_site(ga: &Value, frames: &BTreeMap<String, Frames>, o: &Options
     let meta = tag_meta(ga)?;
     let res: SiteResult = calibrate_with_tags(frames, &meta, o.holdout_frac, &o.gate)?;
     let model_du = Model::from_ga(ga, 1.0)?;
-    let use_ga = !model_du.outline.is_empty() && model_du.mounts.len() >= 2;
+    let (use_ga, ga_skipped) = ga_usable(&model_du, &res);
+    if let Some(why) = &ga_skipped {
+        eprintln!("warning: {why}");
+    }
     let mut cams: BTreeMap<String, Cam> = res.cameras.iter().map(|(c, r)| (c.clone(), r.cam.clone())).collect();
     let mut tags = res.tags.clone();
     let mut report = json!({"reference_tag": res.reference_tag, "holdout_tags": res.holdout, "unlinked_cameras": res.unlinked,
-                            "checkpoints": res.checkpoints});
+                            "ga_skipped": ga_skipped});
     let model = if use_ga {
         let lines: BTreeMap<String, Vec<[f64; 4]>> = res.cameras.iter().map(|(c, r)| (c.clone(), r.lines.clone())).collect();
         let al = align_ga_to_tags(&cams, &lines, &model_du)?;
@@ -114,7 +120,7 @@ pub fn calibrate_site(ga: &Value, frames: &BTreeMap<String, Frames>, o: &Options
         report["ga"] = Value::Null;
         Model::from_ga(
             &json!({"schema": "vg360.ga-deck/v1", "site": ga["site"], "deck": ga["deck"],
-                                "outline": deck_box(&cams), "lines": [], "footprints": [], "camera_mounts": []}),
+                                "outline": deck_box(&cams)?, "lines": [], "footprints": [], "camera_mounts": []}),
             1.0,
         )?
     };
@@ -137,6 +143,11 @@ pub fn calibrate_site(ga: &Value, frames: &BTreeMap<String, Frames>, o: &Options
         }
         quality.insert(cid.clone(), q);
     }
+    // checkpoints + quality gate on the cameras as they will be published (the GA refinement may have
+    // replaced some); frame independent, so the plan transform above does not change them (notebook
+    // `calibrate_site_tags`: rows / flags from `frame_cal`)
+    let (rows, flags) = regate(&res, &meta, &cams, &o.gate);
+    report["checkpoints"] = serde_json::to_value(&rows).unwrap();
     let cov = coverage_raster(&model, &cams, o.coverage_cell_m, o.min_person_px);
     let sum = coverage_summary(&cov);
     let mut out = BTreeMap::new();
@@ -153,8 +164,13 @@ pub fn calibrate_site(ga: &Value, frames: &BTreeMap<String, Frames>, o: &Options
         q["has_vertical_vp"] = json!(r.vp.vertical);
         q["scale_source"] = json!(if use_ga { "apriltags + GA drawing" } else { "apriltags (no GA)" });
         q["ga_scale_m_per_du"] = json!(model.scale_m_per_du);
-        q["checkpoints"] = serde_json::to_value(&r.checkpoints).unwrap();
-        q["review_reasons"] = json!(r.review_reasons);
+        let checkpoints: Vec<&Checkpoint> = rows.iter().filter(|x| &x.camera == cid).collect();
+        let mut reasons = flags.get(cid).cloned().unwrap_or_default();
+        if let Some(why) = &ga_skipped {
+            reasons.push(why.clone());
+        }
+        q["checkpoints"] = serde_json::to_value(&checkpoints).unwrap();
+        q["review_reasons"] = json!(reasons);
         let mut sl = r.lines.clone();
         sl.sort_by(|a, b| crate::vp::seg_len(b).total_cmp(&crate::vp::seg_len(a)));
         sl.truncate(400);
@@ -162,7 +178,7 @@ pub fn calibrate_site(ga: &Value, frames: &BTreeMap<String, Frames>, o: &Options
             "object_type": "Camera", "id": cid, "site": model.site, "deck": model.deck,
             "ptz_preset": model.mounts.get(cid).and_then(|m| m.preset.clone()),
             "calibration": {
-                "state": if r.needs_review() { "NEEDS_REVIEW" } else { "PROPOSED" },
+                "state": if reasons.is_empty() { "PROPOSED" } else { "NEEDS_REVIEW" },
                 "method": "LSD lines -> vanishing points -> AprilTag bundle adjustment (+ GA line alignment) [vg360-calib]",
                 "image_size": [cam.size.0, cam.size.1],
                 "intrinsics": {"f_px": round(cam.f, 2), "cx": k[(0, 2)], "cy": k[(1, 2)], "distortion": "none"},
@@ -195,8 +211,44 @@ pub fn calibrate_site(ga: &Value, frames: &BTreeMap<String, Frames>, o: &Options
     Ok(SiteOut { model, cameras: out, site, report })
 }
 
+/// Whether the GA drawing can be aligned: it needs an outline and ≥ 2 *calibrated* cameras with mast
+/// marks (`align_ga_to_tags`' initial similarity). A GA without mast marks is the documented tags-only
+/// mode; a GA whose mast marks are on fewer than 2 calibrated cameras falls back to it too, with the
+/// reason returned (logged and added to every camera's review reasons) instead of failing the site.
+pub fn ga_usable(model_du: &Model, res: &SiteResult) -> (bool, Option<String>) {
+    if model_du.outline.is_empty() || model_du.mounts.len() < 2 {
+        return (false, None);
+    }
+    let marked: Vec<&String> = res.cameras.keys().filter(|c| model_du.mounts.contains_key(*c)).collect();
+    if marked.len() >= 2 {
+        return (true, None);
+    }
+    (
+        false,
+        Some(format!(
+            "GA drawing not used: only {} calibrated camera(s) {:?} carry a GA mast mark (≥ 2 needed); plan frame from the tags alone",
+            marked.len(),
+            marked
+        )),
+    )
+}
+
+/// Checkpoints and quality gate re-run on the final cameras; the per-camera fit statistics (tag-corner
+/// RMS, tags in the fit) stay those of the bundle adjustment, as in the notebook.
+fn regate(
+    res: &SiteResult,
+    meta: &BTreeMap<u32, TagMeta>,
+    cams: &BTreeMap<String, Cam>,
+    gate: &GateCfg,
+) -> (Vec<Checkpoint>, BTreeMap<String, Vec<String>>) {
+    let rows = checkpoint_report(&res.obs, meta, cams, &res.holdout);
+    let stats: BTreeMap<String, CamStats> = res.cameras.iter().map(|(c, r)| (c.clone(), r.stats.clone())).collect();
+    let flags = tag_quality_gate(&stats, cams, &rows, gate);
+    (rows, flags)
+}
+
 /// Without a GA drawing: the deck is taken as the box around the cameras' ground footprints.
-fn deck_box(cams: &BTreeMap<String, Cam>) -> Value {
+fn deck_box(cams: &BTreeMap<String, Cam>) -> Result<Value, String> {
     let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for c in cams.values() {
         for (u, v) in [(0.5, 0.95), (0.05, 0.95), (0.95, 0.95), (0.5, 0.6), (0.1, 0.6), (0.9, 0.6)] {
@@ -208,7 +260,10 @@ fn deck_box(cams: &BTreeMap<String, Cam>) -> Value {
             }
         }
     }
-    json!([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+    if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+        return Err("no GA drawing and no calibrated camera sees the deck: cannot bound the deck".into());
+    }
+    Ok(json!([[x0, y0], [x1, y0], [x1, y1], [x0, y1]]))
 }
 
 /// The `twin_cameras.json` document.
@@ -216,4 +271,99 @@ pub fn twin_cameras(o: &SiteOut) -> Value {
     json!({"schema": "vg360.twin-cameras/v1", "site": o.site,
            "cameras": o.cameras.iter().map(|(c, x)| (c.clone(), x.record.clone())).collect::<serde_json::Map<String, Value>>(),
            "report": o.report})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calibrate::CameraResult;
+    use crate::geom::r_from_ypr;
+    use crate::vp::VpCamera;
+
+    /// Two cameras over a deck with flat tags 1, 2 (fitted) and 3 (held out), observations exact.
+    fn site() -> (SiteResult, BTreeMap<u32, TagMeta>) {
+        let meta: BTreeMap<u32, TagMeta> = (1..=3).map(|t| (t, TagMeta { size: 0.6, mount: Mount::Flat })).collect();
+        let tags: BTreeMap<u32, TagPose> = [(1, (0.0, 0.0)), (2, (4.0, 1.0)), (3, (2.0, 3.0))]
+            .into_iter()
+            .map(|(t, (x, y))| (t, TagPose { c: V3::new(x, y, 0.0), yaw: 0.2 * t as f64 }))
+            .collect();
+        let cams = [
+            ("A", Cam { f: 1000.0, r: r_from_ypr(0.6, 0.6, 0.0), c: V3::new(-6.0, -5.0, 8.0), size: (1280, 720) }),
+            ("B", Cam { f: 1000.0, r: r_from_ypr(2.4, 0.6, 0.0), c: V3::new(9.0, -4.0, 8.0), size: (1280, 720) }),
+        ];
+        let mut obs = BTreeMap::new();
+        let mut cameras = BTreeMap::new();
+        for (c, cam) in &cams {
+            let o: BTreeMap<u32, [V2; 4]> =
+                tags.iter().map(|(t, p)| (*t, tag_corners_world(&meta[t], p).map(|q| cam.project(&q).0))).collect();
+            assert!(o.values().flatten().all(|q| q[0] > 0.0 && q[0] < 1280.0 && q[1] > 0.0 && q[1] < 720.0));
+            obs.insert(c.to_string(), o);
+            let vp = VpCamera {
+                k: cam.k(),
+                f: cam.f,
+                f_spread: f64::NAN,
+                up: cam.r.column(2).into_owned(),
+                hdirs: vec![],
+                vertical: true,
+                roll_deg: 0.0,
+                pitch_deg: 0.0,
+                vps: vec![],
+            };
+            let r = CameraResult {
+                cam: cam.clone(),
+                stats: CamStats { rms_px: 0.2, n_tags: 2 },
+                vp,
+                lines: vec![],
+                median: vec![],
+                review_reasons: vec![],
+                checkpoints: vec![],
+            };
+            cameras.insert(c.to_string(), r);
+        }
+        let res = SiteResult {
+            cameras,
+            tags,
+            reference_tag: 1,
+            holdout: vec![3],
+            obs,
+            unlinked: vec![],
+            deck_yaw: 0.0,
+            checkpoints: vec![],
+        };
+        (res, meta)
+    }
+
+    #[test]
+    fn the_gate_is_rerun_on_refined_cameras() {
+        let (res, meta) = site();
+        let mut cams: BTreeMap<String, Cam> = res.cameras.iter().map(|(c, r)| (c.clone(), r.cam.clone())).collect();
+        let (rows, flags) = regate(&res, &meta, &cams, &GateCfg::default());
+        assert_eq!(rows.len(), 2);
+        assert!(flags.values().all(|f| f.is_empty()), "{flags:?}");
+        // a GA refinement that moved camera B by 30 cm: the held-out tag no longer agrees
+        cams.get_mut("B").unwrap().c += V3::new(0.3, 0.0, 0.0);
+        let (rows, flags) = regate(&res, &meta, &cams, &GateCfg::default());
+        assert!(rows.iter().all(|r| r.cross_camera_m.unwrap() > 0.2), "{rows:?}");
+        assert!(flags["B"].iter().any(|w| w.contains("cameras disagree")), "{flags:?}");
+    }
+
+    #[test]
+    fn a_ga_with_too_few_marked_cameras_falls_back_to_tags_only() {
+        let (res, _) = site();
+        let ga = |mounts: Value| {
+            json!({"schema": "vg360.ga-deck/v1", "outline": [[0, 0], [10, 0], [10, 10], [0, 10]],
+                   "lines": [], "footprints": [], "camera_mounts": mounts})
+        };
+        let mount = |id: &str| json!({"camera_id": id, "mast_du": [1, 2], "image_size": [1280, 720]});
+        // GA marks A and an uncalibrated camera Z: only one calibrated camera is marked
+        let m = Model::from_ga(&ga(json!([mount("A"), mount("Z")])), 1.0).unwrap();
+        let (use_ga, why) = ga_usable(&m, &res);
+        assert!(!use_ga);
+        assert!(why.unwrap().contains("only 1 calibrated camera"));
+        let m = Model::from_ga(&ga(json!([mount("A"), mount("B")])), 1.0).unwrap();
+        assert_eq!(ga_usable(&m, &res), (true, None));
+        // no mast marks at all: the documented tags-only mode, no warning
+        let m = Model::from_ga(&ga(json!([])), 1.0).unwrap();
+        assert_eq!(ga_usable(&m, &res), (false, None));
+    }
 }

@@ -82,17 +82,72 @@ pub fn vp_angular_error(s: &Seg, vp: &V3) -> f64 {
     c.clamp(0.0, 1.0).acos().to_degrees()
 }
 
-/// Least-squares intersection of lines: min Σ w_i (l_i·v)², |v| = 1.
-fn refine_vp(lines: &[Seg], idx: &[usize], w: &[f64]) -> V3 {
+/// Sine of the largest angle between two segment directions of the group (0 when all are parallel or
+/// collinear in the image: no VP can be located from them). Segments shorter than 1e-9 are ignored.
+pub fn direction_spread(lines: &[Seg], idx: &[usize]) -> f64 {
+    let dirs: Vec<[f64; 2]> = idx
+        .iter()
+        .filter_map(|&i| {
+            let s = &lines[i];
+            let (dx, dy) = (s[2] - s[0], s[3] - s[1]);
+            let n = dx.hypot(dy);
+            (n > 1e-9).then(|| [dx / n, dy / n])
+        })
+        .collect();
+    let mut m = 0.0f64;
+    for (a, p) in dirs.iter().enumerate() {
+        for q in &dirs[a + 1..] {
+            m = m.max((p[0] * q[1] - p[1] * q[0]).abs());
+        }
+    }
+    m
+}
+
+/// A line group whose directions spread less than this has no locatable VP (test_clifford `vp_calibrate`).
+pub const MIN_DIRECTION_SPREAD: f64 = 1e-6;
+
+/// Least-squares intersection of lines: min Σ w_i (l_i·v)², |v| = 1 (the notebook's `refine_vp`,
+/// length-weighted). Hartley-normalised as test_clifford's `vanishing_point`: segment end points are
+/// moved to their centroid and scaled to mean distance √2 before the eigen-solve (pixel coordinates
+/// in the hundreds make the 3 × 3 scatter matrix badly conditioned), and the normalisation is undone
+/// on the homogeneous result, so VPs at infinity (v_z ≈ 0) stay representable. None for a degenerate
+/// group (< 2 usable segments, or all directions within [`MIN_DIRECTION_SPREAD`]).
+fn refine_vp(lines: &[Seg], idx: &[usize], w: &[f64]) -> Option<V3> {
+    let usable: Vec<usize> = idx.iter().copied().filter(|&i| seg_len(&lines[i]) > 1e-9).collect();
+    if usable.len() < 2 || direction_spread(lines, &usable) < MIN_DIRECTION_SPREAD {
+        return None;
+    }
+    let k = 2.0 * usable.len() as f64;
+    let (mut mx, mut my) = (0.0, 0.0);
+    for &i in &usable {
+        let s = &lines[i];
+        mx += s[0] + s[2];
+        my += s[1] + s[3];
+    }
+    let (mx, my) = (mx / k, my / k);
+    let md = usable
+        .iter()
+        .map(|&i| (lines[i][0] - mx).hypot(lines[i][1] - my) + (lines[i][2] - mx).hypot(lines[i][3] - my))
+        .sum::<f64>()
+        / k;
+    if md < 1e-12 {
+        return None;
+    }
+    let sc = std::f64::consts::SQRT_2 / md;
     let mut a = M3::zeros();
-    for &i in idx {
-        let l = homog_line(&lines[i]) * w[i];
+    for &i in &usable {
+        let s = &lines[i];
+        let n = [(s[0] - mx) * sc, (s[1] - my) * sc, (s[2] - mx) * sc, (s[3] - my) * sc];
+        let l = homog_line(&n) * w[i];
         a += l * l.transpose();
     }
     let e = a.symmetric_eigen();
-    let k = (0..3).min_by(|&x, &y| e.eigenvalues[x].total_cmp(&e.eigenvalues[y])).unwrap();
-    let v: V3 = e.eigenvectors.column(k).into_owned();
-    v / (v.norm() + 1e-12)
+    let kmin = (0..3).min_by(|&x, &y| e.eigenvalues[x].total_cmp(&e.eigenvalues[y]))?;
+    let vn: V3 = e.eigenvectors.column(kmin).into_owned();
+    // undo: p_n = T p with T = [[sc, 0, −sc·mx], [0, sc, −sc·my], [0, 0, 1]]  →  v = T⁻¹ v_n
+    let v = V3::new(vn[0] / sc + mx * vn[2], vn[1] / sc + my * vn[2], vn[2]);
+    let n = v.norm();
+    (n.is_finite() && n > 0.0).then(|| v / n)
 }
 
 #[derive(Clone, Debug)]
@@ -145,9 +200,20 @@ pub fn find_vanishing_points(lines: &[Seg], max_vps: usize, iters: usize, tol_de
             break;
         }
         let mut inl: Vec<usize> = remaining.iter().copied().filter(|&k| vp_angular_error(&lines[k], &v) < tol_deg).collect();
+        let mut degenerate = false;
         for _ in 0..3 {
-            v = refine_vp(lines, &inl, &l);
+            let Some(r) = refine_vp(lines, &inl, &l) else {
+                degenerate = true;
+                break;
+            };
+            v = r;
             inl = remaining.iter().copied().filter(|&k| vp_angular_error(&lines[k], &v) < tol_deg).collect();
+        }
+        if degenerate {
+            // all inliers parallel / collinear in the image: no VP can be located from them; drop the
+            // group so the next round looks at the other lines
+            remaining.retain(|k| !inl.contains(k));
+            continue;
         }
         let support = inl.iter().map(|&k| l[k]).sum::<f64>() / total;
         remaining.retain(|k| !inl.contains(k));
@@ -171,11 +237,33 @@ pub fn focal_from_orthogonal_vps(v1: &V3, v2: &V3, pp: [f64; 2]) -> Option<f64> 
     (f2 > 0.0).then(|| f2.sqrt())
 }
 
+/// A VP farther than this many image sizes (max(w, h)) from the principal point is treated as at
+/// infinity for the focal length (test_clifford `vp_calibrate`).
+pub const FAR_VP_IMAGE_SIZES: f64 = 50.0;
+
+/// True when the VP is at infinity (v_z ≈ 0, non-finite) or farther than `far` px from `pp`.
+pub fn vp_at_infinity(v: &V3, pp: [f64; 2], far: f64) -> bool {
+    if v[2].abs() < 1e-9 {
+        return true;
+    }
+    let (x, y) = (v[0] / v[2], v[1] / v[2]);
+    !(x.is_finite() && y.is_finite()) || (x - pp[0]).hypot(y - pp[1]) > far
+}
+
 #[derive(Clone, Debug)]
 pub struct HDir {
+    /// unit direction orthogonalised against world up (horizontal by construction)
     pub dir: V3,
     pub vp: V3,
     pub support: f64,
+}
+
+impl HDir {
+    /// The raw (not orthogonalised) unit direction of the VP in camera coordinates, K⁻¹ vp: the one to
+    /// test for "is this VP horizontal" (notebook `calibrate_with_tags`).
+    pub fn raw_dir(&self, k: &M3) -> V3 {
+        vp_direction(&self.vp, k)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -218,10 +306,19 @@ pub fn camera_from_vps(vps: &[Vp], lines: &[Seg], size: (u32, u32), f_prior: Opt
         }
     }
     let horiz: Vec<&Vp> = vps.iter().enumerate().filter(|(k, _)| Some(*k) != vert).map(|(_, v)| v).collect();
+    // f² = −(v1 − p)·(v2 − p) only for VPs that are located: one farther than 50 image sizes is taken as
+    // at infinity and gives no focal estimate (test_clifford `vp_calibrate` NearInfinity)
+    let far = FAR_VP_IMAGE_SIZES * w.max(h);
+    let focal = |a: &V3, b: &V3| -> Option<f64> {
+        if vp_at_infinity(a, pp, far) || vp_at_infinity(b, pp, far) {
+            return None;
+        }
+        focal_from_orthogonal_vps(a, b, pp)
+    };
     let (mut fs, mut ws) = (vec![], vec![]);
     if let Some(vi) = vert {
         for hv in &horiz {
-            if let Some(f) = focal_from_orthogonal_vps(&vps[vi].vp, &hv.vp, pp) {
+            if let Some(f) = focal(&vps[vi].vp, &hv.vp) {
                 if 0.3 * w < f && f < 4.0 * w {
                     let v = hv.vp;
                     let far = if v[2].abs() > 1e-9 { (v[0] / v[2] - pp[0]).hypot(v[1] / v[2] - pp[1]) / w } else { 1e3 };
@@ -232,7 +329,7 @@ pub fn camera_from_vps(vps: &[Vp], lines: &[Seg], size: (u32, u32), f_prior: Opt
         }
     }
     if fs.is_empty() && horiz.len() >= 2 {
-        if let Some(f) = focal_from_orthogonal_vps(&horiz[0].vp, &horiz[1].vp, pp) {
+        if let Some(f) = focal(&horiz[0].vp, &horiz[1].vp) {
             if 0.3 * w < f && f < 4.0 * w {
                 fs.push(f);
                 ws.push(1.0);
@@ -328,6 +425,64 @@ mod tests {
         assert!((cam.pitch_deg - 25.0).abs() < 0.3, "pitch {}", cam.pitch_deg);
         let up_true = r * V3::z();
         assert!(cam.up.dot(&up_true) > 0.9999);
+    }
+
+    #[test]
+    fn normalised_refinement_finds_finite_and_infinite_vps_and_rejects_degenerate_groups() {
+        // lines through (5000, −3000), far outside a 1280 × 720 image
+        let p = [5000.0, -3000.0];
+        let seg = |x: f64, y: f64, t: f64| -> Seg { [x, y, x + t * (p[0] - x), y + t * (p[1] - y)] };
+        let lines: Vec<Seg> = (0..8).map(|i| seg(100.0 + 140.0 * i as f64, 650.0 - 20.0 * i as f64, 0.05)).collect();
+        let idx: Vec<usize> = (0..lines.len()).collect();
+        let w: Vec<f64> = lines.iter().map(seg_len).collect();
+        let v = refine_vp(&lines, &idx, &w).unwrap();
+        assert!((v[0] / v[2] - p[0]).abs() < 1e-6 && (v[1] / v[2] - p[1]).abs() < 1e-6, "{v:?}");
+        // exactly parallel or collinear image lines: a degenerate group (test_clifford rejects it)
+        let par: Vec<Seg> = (0..6).map(|i| [0.0, 10.0 * i as f64, 300.0, 10.0 * i as f64 + 100.0]).collect();
+        assert!(refine_vp(&par, &[0, 1, 2, 3, 4, 5], &[1.0; 6]).is_none());
+        let col: Vec<Seg> = vec![[0.0, 0.0, 100.0, 0.0], [200.0, 0.0, 300.0, 0.0], [400.0, 0.0, 500.0, 0.0]];
+        assert!(direction_spread(&col, &[0, 1, 2]) < MIN_DIRECTION_SPREAD);
+        assert!(refine_vp(&col, &[0, 1, 2], &[1.0; 3]).is_none());
+        // nearly parallel (not degenerate): lines y = 10i + (100 + 0.01i) x / 300 meet at (−3e5, −1e5)
+        let near: Vec<Seg> = (0..6).map(|i| [0.0, 10.0 * i as f64, 300.0, 10.0 * i as f64 * 1.001 + 100.0]).collect();
+        let v = refine_vp(&near, &[0, 1, 2, 3, 4, 5], &[1.0; 6]).unwrap();
+        assert!((v[0] / v[2] + 3e5).abs() < 100.0 && (v[1] / v[2] + 1e5).abs() < 100.0, "{v:?}");
+        assert!(vp_at_infinity(&v, [640.0, 360.0], 50.0 * 1280.0));
+        // find_vanishing_points drops a degenerate group instead of returning a VP from it
+        assert!(find_vanishing_points(&par, 2, 200, 1.5, 0.05, 0).is_empty());
+    }
+
+    #[test]
+    fn a_vp_beyond_fifty_image_sizes_gives_no_focal() {
+        let (w, h) = (1280u32, 720u32);
+        let pp = [640.0, 360.0];
+        assert!(vp_at_infinity(&V3::new(1.0, 0.0, 0.0), pp, 64000.0));
+        assert!(vp_at_infinity(&V3::new(70000.0, 360.0, 1.0), pp, 64000.0));
+        assert!(!vp_at_infinity(&V3::new(6000.0, 360.0, 1.0), pp, 64000.0));
+        // vertical VP below the image, a horizontal VP 100 000 px away (f² would come out positive)
+        let mk = |vp: V3| {
+            let lines: Vec<Seg> = (0..6)
+                .map(|i| {
+                    let (x, y) = (200.0 + 150.0 * i as f64, 100.0 + 40.0 * i as f64);
+                    let (dx, dy) = (vp[0] / vp[2] - x, vp[1] / vp[2] - y);
+                    let n = dx.hypot(dy);
+                    [x, y, x + 60.0 * dx / n, y + 60.0 * dy / n]
+                })
+                .collect();
+            (vp, lines)
+        };
+        let (vv, mut lines) = mk(V3::new(700.0, 3000.0, 1.0));
+        let (hv, hl) = mk(V3::new(-100_000.0, 200.0, 1.0));
+        lines.extend(hl);
+        let vps = vec![
+            Vp { vp: vv / vv.norm(), inliers: (0..6).collect(), support: 0.5 },
+            Vp { vp: hv / hv.norm(), inliers: (6..12).collect(), support: 0.5 },
+        ];
+        assert!(focal_from_orthogonal_vps(&vps[0].vp, &vps[1].vp, pp).is_some());
+        let cam = camera_from_vps(&vps, &lines, (w, h), Some(777.0));
+        assert!(cam.vertical);
+        assert_eq!(cam.f, 777.0, "the far VP must not give the focal");
+        assert!(cam.f_spread.is_nan());
     }
 
     #[test]

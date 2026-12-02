@@ -294,7 +294,12 @@ pub fn rules(x: &[f64; 7]) -> usize {
 
 /// Softmax classifier trained in the notebook (`train_tamper_classifier`, SAM): x' = (x − μ)/σ,
 /// class = argmax [x', 1] · W.
+///
+/// Deserialising validates the dimensions (`#[serde(try_from)]`, see [`TamperModel::validate`]), so a
+/// malformed `tamper_model.json` is a load error naming the problem rather than a panic in `predict`.
+/// `predict` itself never indexes out of range, even on a model built by hand and never validated.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(try_from = "RawTamperModel")]
 pub struct TamperModel {
     pub classes: Vec<String>,
     pub mu: Vec<f64>,
@@ -302,10 +307,29 @@ pub struct TamperModel {
     /// (d + 1) × K
     #[serde(rename = "W")]
     pub w: Vec<Vec<f64>>,
-    #[serde(default = "k3")]
     pub k_debounce: u32,
-    #[serde(default)]
     pub report: serde_json::Value,
+}
+
+/// The JSON as written by the notebook, before validation.
+#[derive(Deserialize)]
+struct RawTamperModel {
+    classes: Vec<String>,
+    mu: Vec<f64>,
+    sd: Vec<f64>,
+    #[serde(rename = "W")]
+    w: Vec<Vec<f64>>,
+    #[serde(default = "k3")]
+    k_debounce: u32,
+    #[serde(default)]
+    report: serde_json::Value,
+}
+
+impl TryFrom<RawTamperModel> for TamperModel {
+    type Error = String;
+    fn try_from(r: RawTamperModel) -> Result<Self, String> {
+        TamperModel::new(r.classes, r.mu, r.sd, r.w, r.k_debounce, r.report)
+    }
 }
 
 fn k3() -> u32 {
@@ -313,16 +337,65 @@ fn k3() -> u32 {
 }
 
 impl TamperModel {
+    /// A validated model: `mu`, `sd` of length 7 (= [`FEAT_NAMES`]), `sd` finite and > 0, `W` of 8 rows
+    /// (7 features + bias) × K ≥ 1 finite columns, K = `classes.len()`, `k_debounce` ≥ 1.
+    pub fn new(
+        classes: Vec<String>,
+        mu: Vec<f64>,
+        sd: Vec<f64>,
+        w: Vec<Vec<f64>>,
+        k_debounce: u32,
+        report: serde_json::Value,
+    ) -> Result<TamperModel, String> {
+        let m = TamperModel { classes, mu, sd, w, k_debounce, report };
+        m.validate()?;
+        Ok(m)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let d = FEAT_NAMES.len();
+        if self.mu.len() != d || self.sd.len() != d {
+            return Err(format!(
+                "tamper model: mu and sd need {d} entries (one per feature), got {} and {}",
+                self.mu.len(),
+                self.sd.len()
+            ));
+        }
+        if let Some(i) = (0..d).find(|&i| !self.mu[i].is_finite() || !(self.sd[i].is_finite() && self.sd[i] > 0.0)) {
+            return Err(format!("tamper model: feature {} ({}) has mu {} sd {}", i, FEAT_NAMES[i], self.mu[i], self.sd[i]));
+        }
+        if self.classes.is_empty() {
+            return Err("tamper model: no classes".into());
+        }
+        if self.w.len() != d + 1 {
+            return Err(format!("tamper model: W needs {} rows ({d} features + bias), got {}", d + 1, self.w.len()));
+        }
+        let k = self.classes.len();
+        if let Some((i, row)) = self.w.iter().enumerate().find(|(_, row)| row.len() != k) {
+            return Err(format!("tamper model: W row {i} has {} columns, expected {k} (one per class)", row.len()));
+        }
+        if self.w.iter().flatten().any(|v| !v.is_finite()) {
+            return Err("tamper model: W has a non-finite entry".into());
+        }
+        if self.k_debounce == 0 {
+            return Err("tamper model: k_debounce must be ≥ 1".into());
+        }
+        Ok(())
+    }
+
+    /// Parse and validate a `tamper_model.json` document.
+    pub fn from_json(text: &str) -> Result<TamperModel, String> {
+        serde_json::from_str(text).map_err(|e| format!("tamper model: {e}"))
+    }
+
+    /// Class index in `0..classes.len()` (0 for a model without classes). Never panics: on a
+    /// validated model every index is in range; on an unvalidated one missing entries count as NaN
+    /// (ordered by `total_cmp`).
     pub fn predict(&self, x: &[f64; 7]) -> usize {
-        let z: Vec<f64> = (0..7).map(|i| (x[i] - self.mu[i]) / self.sd[i]).chain([1.0]).collect();
-        let k = self.w[0].len();
-        (0..k)
-            .max_by(|&a, &b| {
-                let sa: f64 = z.iter().zip(&self.w).map(|(v, row)| v * row[a]).sum();
-                let sb: f64 = z.iter().zip(&self.w).map(|(v, row)| v * row[b]).sum();
-                sa.total_cmp(&sb)
-            })
-            .unwrap_or(0)
+        let at = |v: &[f64], i: usize| v.get(i).copied().unwrap_or(f64::NAN);
+        let z: Vec<f64> = (0..7).map(|i| (x[i] - at(&self.mu, i)) / at(&self.sd, i)).chain([1.0]).collect();
+        let score = |a: usize| -> f64 { z.iter().zip(&self.w).map(|(v, row)| v * at(row, a)).sum() };
+        (0..self.classes.len()).max_by(|&a, &b| score(a).total_cmp(&score(b))).unwrap_or(0)
     }
 }
 
@@ -398,9 +471,36 @@ pub fn tamper_to_guard(class: &str) -> CalState {
     }
 }
 
-/// Per camera: 5-class tamper on a 640 × 360 copy → for OK / SHIFTED the metric test decides (deck shift
-/// > tolerance → SHIFTED: zone rules invalid; a small pixel shift → SHIFTED_MINOR: zones re-mapped,
-/// logged) → k-consecutive debounce (Lean `count`) → observation for the lifecycle.
+/// The tamper class combined with the metric deck-shift test. `shift` = (deck shift p90 m, rotation°,
+/// corner shift px at 640) when a reference → live homography was found.
+///
+/// * A deck shift above `tol_m` is SHIFTED (→ INVALID) whatever the classifier said. A camera knocked
+///   upward sees more sky and is easily classed OCCLUDED or DEFOCUSED (→ DEGRADED only), which would
+///   keep zone alerts sounding on a calibration that no longer maps the deck.
+///   Divergence from the notebook: its `TamperMonitor.classify` runs the metric test only for OK /
+///   SHIFTED, so it has this flaw; here the metric test runs on every frame with a homography.
+/// * Otherwise OK / SHIFTED are decided by the metric test (SHIFTED_MINOR for a sub-tolerance shift of
+///   more than 1 px, else OK), and OCCLUDED / DEFOCUSED / VIEW_LOST stay as classified.
+/// * SHIFTED without a homography is VIEW_LOST.
+pub fn resolve_class(tclass: &str, shift: Option<(f64, f64, f64)>, tol_m: f64) -> &str {
+    match shift {
+        Some((disp, _, _)) if disp > tol_m => "SHIFTED",
+        Some((_, _, px)) if tclass == "OK" || tclass == "SHIFTED" => {
+            if px > 1.0 {
+                "SHIFTED_MINOR"
+            } else {
+                "OK"
+            }
+        }
+        None if tclass == "SHIFTED" => "VIEW_LOST",
+        _ => tclass,
+    }
+}
+
+/// Per camera: 5-class tamper on a 640 × 360 copy → the metric test whenever a homography is found
+/// (deck shift > tolerance → SHIFTED: zone rules invalid, whatever the class; for OK / SHIFTED a small
+/// pixel shift → SHIFTED_MINOR: zones re-mapped, logged; see [`resolve_class`]) → k-consecutive
+/// debounce (Lean `count`) → observation for the lifecycle.
 pub struct TamperMonitor {
     pub model: Option<TamperModel>,
     pub cam: Cam,
@@ -422,7 +522,7 @@ impl TamperMonitor {
         range_max: f64,
         tol_m: f64,
     ) -> TamperMonitor {
-        let k = model.as_ref().map(|m| m.k_debounce).unwrap_or(3);
+        let k = model.as_ref().map(|m| m.k_debounce).unwrap_or(3).max(1);
         TamperMonitor {
             model,
             cam,
@@ -452,33 +552,19 @@ impl TamperMonitor {
             alarm_class: "OK".into(),
             observation: CalState::Ok,
         };
-        if tclass == "OK" || tclass == "SHIFTED" {
-            match hm {
-                None => {
-                    if tclass == "SHIFTED" {
-                        c.class = "VIEW_LOST".into();
-                    }
-                }
-                Some(h640) => {
-                    // 640×360 homography → full-resolution pixels
-                    let (sx, sy) = (full.w as f64 / TW as f64, full.h as f64 / TH as f64);
-                    let s = M3::new(sx, 0.0, 0.0, 0.0, sy, 0.0, 0.0, 0.0, 1.0);
-                    let hf = s * h640 * s.try_inverse().unwrap();
-                    let (disp, rot) = deck_shift_from_homography(&hf, &self.cam, self.bounds, self.range_max);
-                    let px = corner_disp(&h640, TW, TH);
-                    c.deck_shift_p90_m = Some(crate::coverage::round(disp, 3));
-                    c.rotation_deg = Some(crate::coverage::round(rot, 3));
-                    c.corner_shift_px640 = Some(crate::coverage::round(px, 2));
-                    c.class = if disp > self.tol_m {
-                        "SHIFTED"
-                    } else if px > 1.0 {
-                        "SHIFTED_MINOR"
-                    } else {
-                        "OK"
-                    }
-                    .into();
-                }
-            }
+        let shift = hm.map(|h640| {
+            // 640×360 homography → full-resolution pixels
+            let (sx, sy) = (full.w as f64 / TW as f64, full.h as f64 / TH as f64);
+            let s = M3::new(sx, 0.0, 0.0, 0.0, sy, 0.0, 0.0, 0.0, 1.0);
+            let si = M3::new(1.0 / sx, 0.0, 0.0, 0.0, 1.0 / sy, 0.0, 0.0, 0.0, 1.0);
+            let (disp, rot) = deck_shift_from_homography(&(s * h640 * si), &self.cam, self.bounds, self.range_max);
+            (disp, rot, corner_disp(&h640, TW, TH))
+        });
+        c.class = resolve_class(&tclass, shift, self.tol_m).into();
+        if let Some((disp, rot, px)) = shift {
+            c.deck_shift_p90_m = Some(crate::coverage::round(disp, 3));
+            c.rotation_deg = Some(crate::coverage::round(rot, 3));
+            c.corner_shift_px640 = Some(crate::coverage::round(px, 2));
         }
         (c.class.clone(), c)
     }
@@ -579,5 +665,68 @@ mod tests {
         assert!(disp > 0.10, "a 0.8° knock moves the far deck by more than 10 cm: {disp}");
         let (d0, _) = deck_shift_from_homography(&M3::identity(), &cam, [0.0, 0.0, 36.0, 24.0], 32.0);
         assert!(d0 < 1e-9);
+    }
+
+    #[test]
+    fn a_deck_shift_is_invalid_whatever_the_tamper_class() {
+        // camera knocked upward: more sky, the classifier says OCCLUDED, but the deck moved 0.4 m
+        let moved = Some((0.4, 1.5, 12.0));
+        for cls in ["OK", "SHIFTED", "OCCLUDED", "DEFOCUSED", "VIEW_LOST"] {
+            let r = resolve_class(cls, moved, 0.10);
+            assert_eq!(r, "SHIFTED", "{cls}");
+            assert_eq!(tamper_to_guard(r), CalState::Invalid);
+        }
+        // below tolerance: OK / SHIFTED follow the metric test, the others keep their class
+        let small = Some((0.02, 0.05, 1.5));
+        assert_eq!(resolve_class("OK", small, 0.10), "SHIFTED_MINOR");
+        assert_eq!(resolve_class("SHIFTED", Some((0.02, 0.05, 0.5)), 0.10), "OK");
+        assert_eq!(resolve_class("OCCLUDED", small, 0.10), "OCCLUDED");
+        assert_eq!(resolve_class("DEFOCUSED", small, 0.10), "DEFOCUSED");
+        // no homography
+        assert_eq!(resolve_class("SHIFTED", None, 0.10), "VIEW_LOST");
+        assert_eq!(resolve_class("OCCLUDED", None, 0.10), "OCCLUDED");
+        assert_eq!(resolve_class("OK", None, 0.10), "OK");
+    }
+
+    fn model_json(mu: usize, sd: usize, rows: usize, cols: usize, classes: usize) -> String {
+        serde_json::json!({
+            "classes": CLASSES[..classes],
+            "mu": vec![0.0; mu], "sd": vec![1.0; sd],
+            "W": vec![vec![0.1; cols]; rows],
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn malformed_tamper_models_are_load_errors_not_panics() {
+        let ok = TamperModel::from_json(&model_json(7, 7, 8, 5, 5)).unwrap();
+        assert_eq!(ok.k_debounce, 3);
+        assert!(ok.predict(&[0.0; 7]) < 5);
+        for (j, what) in [
+            (model_json(6, 7, 8, 5, 5), "mu and sd"),
+            (model_json(7, 3, 8, 5, 5), "mu and sd"),
+            (model_json(7, 7, 0, 5, 5), "rows"),
+            (model_json(7, 7, 8, 0, 5), "columns"),
+            (model_json(7, 7, 8, 4, 5), "columns"),
+            (model_json(7, 7, 8, 5, 0), "no classes"),
+        ] {
+            let e = TamperModel::from_json(&j).unwrap_err();
+            assert!(e.contains(what), "{e}");
+            // the server's loader path (plain serde) fails the same way
+            assert!(serde_json::from_str::<TamperModel>(&j).is_err());
+        }
+        let zero_sd = model_json(7, 7, 8, 5, 5).replace("\"sd\":[1.0,", "\"sd\":[0.0,");
+        assert!(TamperModel::from_json(&zero_sd).unwrap_err().contains("sd"));
+        // a hand-built, never validated model still cannot panic
+        let bad = TamperModel {
+            classes: vec!["OK".into(); 5],
+            mu: vec![],
+            sd: vec![],
+            w: vec![vec![]],
+            k_debounce: 3,
+            report: serde_json::Value::Null,
+        };
+        assert!(bad.validate().is_err());
+        assert!(bad.predict(&[1.0; 7]) < 5);
     }
 }
