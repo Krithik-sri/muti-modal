@@ -252,6 +252,16 @@ re-captures it after a camera is re-aimed.
 * **Paused** — a larger move, or a blocked / lost view (after their hold times): no detections and no rules on
   that camera until it is aligned again.
 
+A stream that gives no frame for 10 s (or three frame periods, if longer) is **stalled**: its guard reports
+VIEW LOST at once, analytics stay paused until the guard confirms the view again, and a `stream-stalled`
+event goes to the evidence log.
+
+On a camera calibrated with `vg360-calib` (below), the guard and the calibration tamper monitor are two
+separate checks. The guard compensates a small knock so that detections and image zones keep working. The
+tamper monitor measures the same knock in metres on the deck: if it moves the deck mapping by more than
+`tol_m` (default 10 cm), the calibration is INVALID and the camera's geometric alerts are muted until it is
+recalibrated, proposed and confirmed, even while the guard shows **Compensated**.
+
 ```toml
 [guard]
 every = 5          # measure once a second at 5 fps
@@ -320,10 +330,19 @@ With `[calibration] dir = "calib"` and `calibration = "<id>"` per camera, `vg360
   an engineer confirms on the **Calibration** page, and INVALID when the camera moves, until a new proposal
   is confirmed;
 - it watches every calibrated camera with the tamper monitor (5-class features, metric deck shift from the
-  measured rotation, k-consecutive debounce).
+  measured rotation, k-consecutive debounce). A deck shift above `tol_m` is INVALID whatever the
+  classifier says, and a lost view (VIEW_LOST: darkness, fog, a grey or frozen stream) is INVALID too.
+  The monitor checks only frames the server reads from the camera's own stream, on the server's clock.
 
 A calibrated camera's geometric alerts, from rules with a zone or a distance, sound only while its
-calibration is confirmed and valid. See [docs/user-guide/calibration.md](docs/user-guide/calibration.md)
+calibration is confirmed and valid and the camera is watched by the tamper monitor. A camera without
+`reference_<id>.png` is logged as not watched (shown on the Calibration page and `GET /api/calibration`)
+and its calibration cannot be confirmed. A confirmation is also refused for a NEEDS_REVIEW calibration, by
+the engineer who proposed it, or when the record, overlay or reference changed on disk since the proposal.
+**Propose again** re-reads the camera's record, reference and overlay from `dir`, so a re-run of
+`vg360-calib` is picked up without a restart. Confirming a calibration (or proposing a changed one)
+re-captures the camera guard's reference at the new pose, so the guard does not keep compensating against
+the view from before the camera moved. `[calibration] dir` and `tamper_model` are relative to site.toml. See [docs/user-guide/calibration.md](docs/user-guide/calibration.md)
 for what is ported and what stays in the notebook (LINEA, the GA drawing vectoriser, the floor plan from
 the CCTV alone, as-built comparison).
 

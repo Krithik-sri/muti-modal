@@ -83,6 +83,10 @@ the median and 7–23 cm at p90. The GA scale was recovered to within 0.2 %.
 | `deck_coverage.svg` | the deck plan: each camera's coverage, equipment, blind spots (hatched) |
 | `report.json` | reference tag, held-out tags, checkpoints, GA scale and alignment, tag poses |
 
+`twin_cameras.json` also carries the run's `report`. Its `ga_skipped` is set when the GA drawing could not
+be used (fewer than 2 calibrated cameras carry a GA mast mark): the plan frame then comes from the tags
+alone, the reason is added to every camera's review reasons, and the Calibration page shows it in a banner.
+
 ![Overlay of a calibrated camera](img/10-calibration-overlay.jpg)
 
 *Green GA lines on the red detected lines: the calibration fits.*
@@ -93,7 +97,7 @@ the median and 7–23 cm at p90. The GA scale was recovered to within 0.2 %.
 
 ```toml
 [calibration]
-dir = "calib"                          # vg360-calib's output
+dir = "calib"                          # vg360-calib's output (paths are relative to site.toml)
 tamper_model = "calib/tamper_model.json"   # optional: the notebook's SAM-trained tamper classifier
 every_s = 1.0                          # tamper check interval per camera
 tol_m = 0.10                           # deck shift that invalidates a calibration
@@ -107,6 +111,11 @@ twin_camera = "C1"                     # optional: deck zones from the Rig Twin 
 
 The calibrated camera model replaces the Rig Twin's for deck grounding and the fall model. Zones still
 come from the Rig Twin, which must use the GA drawing's plan frame.
+
+Every calibrated camera needs its `reference_<id>.png`. Without it (or if it cannot be read) the server logs
+a warning, the camera is **not watched** by the tamper monitor (the Calibration page says so, and
+`GET /api/calibration` gives `"monitored": false` with the reason), its geometric alerts stay muted, and its
+calibration cannot be confirmed.
 
 ## Confirm in the console
 
@@ -122,29 +131,60 @@ The lifecycle follows the Lean model in `proofs/Calibration.lean`:
   rules with a zone or a distance, are recorded but **not sounded** until an engineer confirms it.
 - An **engineer** opens the overlay, checks that the green GA lines lie on the deck's real lines, and presses
   **Confirm calibration**. The confirmer cannot be the person who proposed it (four eyes). The
-  confirmation, with the SHA-256 of the record and of the overlay, goes to the evidence log.
+  confirmation, with the SHA-256 of the record, the overlay and the reference, goes to the evidence log.
+  These are the hashes taken when the calibration was proposed: if `twin_cameras.json`, the overlay or the
+  reference changed on disk since then, the confirmation is refused, so propose again.
+- Confirming re-captures the camera guard's reference from the next frames (`reference-reset` in the
+  evidence log), and gives the engine the calibrated camera model again. The guard then measures moves from
+  the confirmed pose, not from the view it had before the camera was knocked and recalibrated.
+- A confirmation is refused for a camera the tamper monitor does not watch (no reference image) and for a
+  calibration that needs review.
 - If the camera moves (see below), the calibration becomes **INVALID**: its geometric alerts are suppressed
   again (Lean `no_zone_alert_when_invalid`), and a pending proposal is voided
   (`invalid_observation_voids_proposal`). Only a new proposal followed by a confirmation clears it
   (`only_confirm_clears_invalid`). Re-run `vg360-calib` (or put the camera back), then press
   **Propose again** and have another engineer confirm.
-- Cameras with **NEEDS REVIEW** cannot be proposed: re-run the calibration with more or bigger tags.
+- **Propose again** re-reads the camera's record, camera model, reference image and overlay from
+  `[calibration] dir` (no restart needed after a re-run of `vg360-calib`). If the calibration changed, its
+  earlier confirmation no longer counts, the engine gets the new camera model, and the guard reference is
+  re-captured.
+- Cameras with **NEEDS REVIEW** cannot be proposed or confirmed, and are never pending, even if an earlier
+  calibration of the camera was proposed: re-run the calibration with more or bigger tags.
 
 ## The calibration guard
 
-Every `every_s`, each calibrated camera's frame is compared with its reference:
+Every `every_s` of server time, each calibrated camera's frame is compared with its reference. Only frames
+the server reads from the camera's own stream are checked; frames posted to `/v1/chat/completions` under a
+site camera's name are analysed but do not feed the tamper monitor, and a request's `t` never sets its
+clock.
 
 1. A **5-class tamper classifier** (OK, SHIFTED, OCCLUDED, DEFOCUSED, VIEW_LOST) runs on 7 features:
    matched and inlier points, inlier ratio, corner displacement, sharpness ratio, flat-area change and
    brightness change. Without `tamper_model` it uses the notebook's rule baseline.
-2. For OK or SHIFTED, the **metric test** decides. The measured homography is read as a camera rotation, and
-   its effect on the deck mapping is measured: a 90th-percentile shift above `tol_m` means SHIFTED (zone
-   rules invalid); a small pixel shift is SHIFTED_MINOR (logged only).
+2. Whenever a homography to the reference is found, the **metric test** runs, whatever the class. The
+   measured homography is read as a camera rotation, and its effect on the deck mapping is measured: a
+   90th-percentile shift above `tol_m` is SHIFTED (zone rules invalid), even if the classifier said
+   OCCLUDED or DEFOCUSED (a camera knocked upward sees more sky and often looks like that). Below `tol_m`,
+   OK and SHIFTED are decided by the pixel shift (SHIFTED_MINOR, logged only, or OK); OCCLUDED, DEFOCUSED
+   and VIEW_LOST stay as classified. SHIFTED without a homography is VIEW_LOST.
 3. A **k-consecutive debounce** (Lean `count`: bursts shorter than k never alarm, k sustained checks always
    do) turns the class into an observation for the lifecycle. SHIFTED and VIEW_LOST give INVALID;
    OCCLUDED and DEFOCUSED give DEGRADED (alerts continue, flagged).
 
+So a calibration becomes INVALID not only when the camera moves but also when its view is lost: darkness,
+dense fog, a lens covered completely, or a grey or frozen stream. It stays INVALID after the view comes
+back; an engineer proposes and confirms it again.
+
 State changes are written to the evidence log (`calibration-guard-state-changed`).
+
+**Camera guard and calibration.** The camera guard (see the [Administrator guide](administrator.md#camera-guard))
+and this calibration guard both notice a knocked camera, with different consequences. The camera guard
+**compensates** a small knock: detections continue and image zones follow the measured shift. The
+calibration guard measures the knock in metres on the deck: above `tol_m` (10 cm by default; a knock of
+under one degree can be enough at range) the calibration is **INVALID** and geometric alerts (zones,
+distances) are muted, even though the camera guard shows **Compensated** and other alerts continue.
+A stalled stream (no frame for 10 s) makes the camera guard report VIEW LOST at once (`stream-stalled` in
+the evidence log).
 
 ![A knocked camera](img/13-calibration-invalid.jpg)
 
@@ -155,8 +195,10 @@ refused until a new calibration is proposed.*
 > **Tamper classifier MCC.** The notebook trains its classifier with SAM and scores it by MCC on ORB
 > features. The Rust runtime computes the same 7 features, but the point matcher is the camera guard's
 > pure-Rust one, so the geometric features are on the same scale without being identical. Re-score the
-> MCC on footage from your site before relying on the classifier's DEGRADED classes. The INVALID path
-> (deck shift from the measured rotation) does not depend on it.
+> MCC on footage from your site before relying on the classifier's DEGRADED classes. The deck-shift path to
+> INVALID does not depend on the classifier: the metric test runs on every check with a homography and
+> overrides any class. VIEW_LOST, the other path to INVALID, does come from the classifier (or from a
+> SHIFTED class with no homography).
 
 ## What is and is not ported
 

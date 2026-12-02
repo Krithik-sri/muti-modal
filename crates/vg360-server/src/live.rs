@@ -167,8 +167,11 @@ pub fn summary(camera: &str, v: &Value, t: f64) -> Value {
             let helmet = ppe[id]["p_hardhat"].get(1).cloned().unwrap_or(Value::Null);
             let inside: Vec<Value> =
                 o["inside"].as_array().into_iter().flatten().filter(|z| z.as_str() != Some("Deck-All")).cloned().collect();
-            json!({"box": o["box"], "track": id, "cls": o["cls"], "helmet": helmet, "inside": inside, "down": false,
-                   "deck_m": o["deck_m"], "fused": ppe[id]["helmet_fused"], "vest": ppe[id]["vest"]})
+            // person-down from the engine's 3-D pose (calibrated cameras only; `Track::pose`)
+            let pose = &o["pose"];
+            json!({"box": o["box"], "track": id, "cls": o["cls"], "helmet": helmet, "inside": inside,
+                   "down": pose["down"].as_bool().unwrap_or(false), "fallen": pose["fallen"].as_bool().unwrap_or(false),
+                   "head_z_m": pose["head_z"], "deck_m": o["deck_m"], "fused": ppe[id]["helmet_fused"], "vest": ppe[id]["vest"]})
         })
         .collect();
     let tile = v["tile_px"].as_u64().unwrap_or(32) as i64;
@@ -193,4 +196,23 @@ pub fn summary(camera: &str, v: &Value, t: f64) -> Value {
         "people": people, "tiles": tiles,
         "alerts": v["alerts"], "held": v["held"], "tracks_n": v["tracks"].as_array().map(|a| a.len()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_reports_the_engines_person_down_state() {
+        let v = json!({"tracks": [
+            {"id": "p1", "cls": "person", "box": [0, 0, 10, 10], "inside": [], "pose": {"head_z": 0.3, "tilt": 70.0, "down": true, "fallen": true}},
+            {"id": "p2", "cls": "person", "box": [0, 0, 10, 10], "inside": [], "pose": {"head_z": 1.7, "tilt": 5.0, "down": false, "fallen": false}},
+            {"id": "p3", "cls": "person", "box": [0, 0, 10, 10], "inside": []}
+        ]});
+        let s = summary("C", &v, 1.0);
+        let p = s["people"].as_array().unwrap();
+        assert_eq!((p[0]["down"].clone(), p[0]["fallen"].clone()), (json!(true), json!(true)));
+        assert_eq!(p[1]["down"], false);
+        assert_eq!(p[2]["down"], false, "no pose (uncalibrated camera): not down");
+    }
 }

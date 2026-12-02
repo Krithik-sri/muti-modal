@@ -127,7 +127,10 @@ Each camera's view is checked against a reference picture taken when it was inst
 
 - **POSITION CORRECT / Aligned**: analytics as calibrated.
 - **CAMERA MOVED / Compensated**: a small knock (up to about 8 % shift, 5° rotation, 6 % zoom). Analytics
-  continue with the zones moved to match, but the camera should be put back.
+  continue with the zones moved to match, but the camera should be put back. On a camera calibrated with
+  `vg360-calib`, even a small knock can move its deck positions by more than 10 cm: its calibration then
+  becomes INVALID and its zone and distance alerts are muted until an engineer recalibrates it (see
+  [Camera calibration](calibration.md#the-calibration-guard)).
 - **CAMERA MOVED / Paused**: a bigger move. **No analytics run on this camera** until it is back in
   position, because zones and distances would be wrong. A blocked or lost view pauses it the same way.
 

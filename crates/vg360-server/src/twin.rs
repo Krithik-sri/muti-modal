@@ -77,13 +77,13 @@ mod tests {
         let a = apply(&twin, &links, &default_nouns()).unwrap();
         assert_eq!(a.cameras, pin.len());
         assert!(a.zones > 0, "the rig twin has zones with rules on");
-        // the integer deck map agrees with vg360-geom's ground() to within 2 mm at 768x448 frames
-        use vg360_engine::vg360_core::deck::DeckMap;
+        // the engine's integer deck map (aligned: identity compensation; 500 m reach) agrees with
+        // vg360-geom's ground() to within 2 mm at 768x448 frames
         let mut checked = 0;
         for (name, site) in &a.sites {
             let (cam, (cw, ch)) = site.camera.as_ref().unwrap();
             let (sx, sy) = (768.0 / *cw as f64, 448.0 / *ch as f64);
-            let m = DeckMap::from_pixel_homography(&vg360_engine::deck_homography(cam, sx, sy)).unwrap();
+            let m = vg360_engine::camera::deck_map(cam, sx, sy, &vg360_engine::guard::I3).unwrap();
             for (u, v) in [(384.0, 400.0), (100.0, 300.0), (700.0, 440.0), (384.0, 250.0)] {
                 let g = cam.ground(u / sx, v / sy);
                 let d = m.ground2((2.0 * u) as i64, (2.0 * v) as i64);
@@ -101,5 +101,29 @@ mod tests {
             }
         }
         assert!(checked >= 10, "{checked} points checked");
+    }
+
+    /// The pinned vg360-geom parses twins strictly: each of these is an error with its reason, not a panic.
+    #[test]
+    fn a_bad_twin_is_an_error() {
+        let twin: Value = serde_json::from_str(
+            &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/golden/rig_twin.json")).unwrap(),
+        )
+        .unwrap();
+        let id = twin["cameras"][0]["id"].as_str().unwrap().to_string();
+        let links = vec![("site-cam".to_string(), id)];
+        for (k, bad, why) in [
+            ("res", json!("0x720"), "zero side"),
+            ("fov", json!(5.0), "fov"),
+            ("pitch", json!(120.0), "pitch"),
+            ("calibration_points", json!([{"world": [1.0], "predicted_px": [1.0, 2.0]}]), "calibration_points"),
+        ] {
+            let mut t = twin.clone();
+            t["cameras"][0][k] = bad;
+            t["cameras"][0].as_object_mut().unwrap().remove("lens");
+            let e = apply(&t, &links, &default_nouns()).err().unwrap_or_else(|| panic!("{k}: accepted"));
+            assert!(e.contains(why), "{k}: {e}");
+        }
+        assert!(apply(&json!({"vg360_twin": 2}), &links, &default_nouns()).is_err());
     }
 }

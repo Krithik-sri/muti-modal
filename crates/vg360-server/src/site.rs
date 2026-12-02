@@ -95,7 +95,9 @@ impl Default for Http {
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct CalibrationSection {
+    /// vg360-calib's output directory; relative to site.toml
     pub dir: PathBuf,
+    /// the notebook's tamper_model.json; relative to site.toml
     pub tamper_model: Option<PathBuf>,
     #[serde(default = "one")]
     pub every_s: f64,
@@ -268,6 +270,10 @@ pub fn load(path: &Path) -> Result<(SiteCfg, Vec<Camera>, Vec<(String, CameraSit
     }
     if let Some(e) = &mut cfg.evidence {
         e.spool = e.spool.as_ref().map(|p| rel(p));
+    }
+    if let Some(c) = &mut cfg.calibration {
+        c.dir = rel(&c.dir);
+        c.tamper_model = c.tamper_model.as_ref().map(|p| rel(p));
     }
     if !(cfg.fps.is_finite() && cfg.fps > 0.0) {
         return Err("fps must be more than 0".into());
@@ -476,7 +482,13 @@ pub fn run(cfg: &SiteCfg, cams: Vec<Camera>, app: crate::AppRef) -> Result<std::
                     fed[i] = Some(Instant::now());
                     stalled[i] = false;
                     let t = crate::now();
-                    let entry = match crate::process(&app, &Rgb { w: f.width, h: f.height, data: rgb }, &name, t) {
+                    let entry = match crate::process(
+                        &app,
+                        &Rgb { w: f.width, h: f.height, data: rgb },
+                        &name,
+                        t,
+                        crate::FrameSource::Stream,
+                    ) {
                         Ok(v) => {
                             let r = recent.entry(name.clone()).or_default();
                             for e in v["runtime_events"].as_array().into_iter().flatten() {
