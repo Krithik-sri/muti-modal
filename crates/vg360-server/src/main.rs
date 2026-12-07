@@ -479,6 +479,7 @@ pub(crate) fn apply_twin(app: &App, v: Value, save: bool) -> Result<Value, (Stat
         for (name, site) in a.sites.iter_mut() {
             if let Some(c) = cal.runtime_camera(name) {
                 site.camera = Some(c); // the calibrated camera replaces the twin's model
+                site.lens = cal.runtime_lens(name);
             }
         }
     }
@@ -597,7 +598,10 @@ pub(crate) fn calibration_to_engine(app: &App, cam: &str, reset: bool, why: &str
             }
         }
     } else if let Some(rc) = cal.runtime_camera(cam) {
-        lk(&app.engine).camera.set_site(cam, vg360_engine::CameraSite { zones: vec![], px_per_metre: None, camera: Some(rc) });
+        lk(&app.engine).camera.set_site(
+            cam,
+            vg360_engine::CameraSite { zones: vec![], px_per_metre: None, camera: Some(rc), lens: cal.runtime_lens(cam) },
+        );
     }
     if reset {
         let ok = lk(&app.engine).camera.reset_reference(cam);
@@ -890,7 +894,12 @@ fn main() {
                                 if k.twin_camera.is_none() {
                                     e.camera.set_site(
                                         name,
-                                        vg360_engine::CameraSite { zones: vec![], px_per_metre: None, camera: Some(rc) },
+                                        vg360_engine::CameraSite {
+                                            zones: vec![],
+                                            px_per_metre: None,
+                                            camera: Some(rc),
+                                            lens: cal.runtime_lens(name),
+                                        },
                                     );
                                 }
                             }

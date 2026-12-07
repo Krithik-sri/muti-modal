@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use vg360_calib::geom::{Cam, M3, V3};
 use vg360_calib::guard::{may_emit_zone_alert, CalState, Ev, Gray, Lifecycle, TamperModel, TamperMonitor};
+use vg360_engine::lens::RadialLens;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Persisted {
@@ -53,6 +54,8 @@ pub struct CalCamera {
     pub id: String,
     pub record: Value,
     pub cam: Cam,
+    /// radial lens of the record (raw pixels are undistorted before grounding); None: pinhole
+    pub lens: Option<RadialLens>,
     pub p: Persisted,
     pub last: Option<Value>,
     /// why the tamper monitor does not watch this camera (None: watched)
@@ -121,7 +124,11 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 
 /// The calibrated camera of a `vg360.twin-cameras/v1` record. Strict: a missing or non-finite number, or
 /// a `R_world_to_camera` that is not a 3 × 3 proper rotation (|RᵀR − I| < 1e-3, det ≈ +1), is an error.
-pub fn cam_from_record(r: &Value) -> Result<Cam, String> {
+///
+/// `intrinsics.distortion` is `"none"` (or absent: old records) or `{"model":"radial","k1":..,"k2":..}`
+/// (OpenCV convention about the image centre, `source` informative); any other model is an error, because
+/// the deck points of raw pixels would be wrong.
+pub fn cam_from_record(r: &Value) -> Result<(Cam, Option<RadialLens>), String> {
     let c = &r["calibration"];
     let num = |v: &Value, what: &str| -> Result<f64, String> {
         v.as_f64().filter(|x| x.is_finite()).ok_or(format!("{what}: expected a finite number, got {v}"))
@@ -157,7 +164,24 @@ pub fn cam_from_record(r: &Value) -> Result<Cam, String> {
             .map(|s| s as u32)
             .ok_or(format!("image_size[{i}]: expected a positive integer"))
     };
-    Ok(Cam { f, r: rm, c: V3::new(pos(0)?, pos(1)?, pos(2)?), size: (side(0)?, side(1)?) })
+    let size = (side(0)?, side(1)?);
+    let lens = match &c["intrinsics"]["distortion"] {
+        Value::Null => None,
+        Value::String(s) if s == "none" => None,
+        d @ Value::Object(_) => {
+            if d["model"] != "radial" {
+                return Err(format!("intrinsics.distortion.model: {} is not supported (only \"radial\")", d["model"]));
+            }
+            let k1 = num(&d["k1"], "intrinsics.distortion.k1")?;
+            let k2 = num(&d["k2"], "intrinsics.distortion.k2")?;
+            // centre = the image centre: where the calibrator puts the principal point
+            let cx = c["intrinsics"]["cx"].as_f64().filter(|x| x.is_finite()).unwrap_or(size.0 as f64 / 2.0);
+            let cy = c["intrinsics"]["cy"].as_f64().filter(|x| x.is_finite()).unwrap_or(size.1 as f64 / 2.0);
+            Some(RadialLens { k1, k2, cx, cy, f })
+        }
+        other => return Err(format!("intrinsics.distortion: expected \"none\" or a radial lens object, got {other}")),
+    };
+    Ok((Cam { f, r: rm, c: V3::new(pos(0)?, pos(1)?, pos(2)?), size }, lens))
 }
 
 /// vg360-calib's `twin_cameras.json` in `dir`.
@@ -202,6 +226,7 @@ fn lifecycle(p: &Persisted) -> Lifecycle {
 struct Loaded {
     record: Value,
     cam: Cam,
+    lens: Option<RadialLens>,
     monitor: Option<TamperMonitor>,
     unmonitored: Option<String>,
     record_sha: String,
@@ -222,7 +247,7 @@ fn load_camera(
     if rec.is_null() {
         return Err(format!("camera {name:?}: calibration {id:?} is not in {}", dir.join("twin_cameras.json").display()));
     }
-    let cam = cam_from_record(&rec).map_err(|e| format!("calibration {id}: {e}"))?;
+    let (cam, lens) = cam_from_record(&rec).map_err(|e| format!("calibration {id}: {e}"))?;
     let reference = dir.join(format!("reference_{id}.png"));
     // hash exactly the bytes the monitor's reference is decoded from
     let (monitor, unmonitored, reference_sha) = match std::fs::read(&reference) {
@@ -257,6 +282,7 @@ fn load_camera(
         overlay_sha: file_sha(&dir.join(format!("overlay_{id}.png"))),
         record: rec,
         cam,
+        lens,
         monitor,
         unmonitored,
         reference_sha,
@@ -330,6 +356,7 @@ impl Calibrations {
                     id: id.clone(),
                     record: l.record,
                     cam: l.cam,
+                    lens: l.lens,
                     p: ps,
                     last: None,
                     unmonitored: l.unmonitored,
@@ -383,6 +410,11 @@ impl Calibrations {
     /// The runtime camera model and its image size, for deck grounding.
     pub fn runtime_camera(&self, name: &str) -> Option<(vg360_geom::camera::Camera, (u32, u32))> {
         self.cams().get(name).map(|c| (c.cam.to_runtime(), c.cam.size))
+    }
+
+    /// The lens of the camera's calibration, if it has one (see [`RadialLens`]).
+    pub fn runtime_lens(&self, name: &str) -> Option<RadialLens> {
+        self.cams().get(name).and_then(|c| c.lens)
     }
 
     /// Whether geometric alerts of this camera may sound: calibration confirmed, not INVALID (Lean
@@ -477,6 +509,7 @@ impl Calibrations {
         let changed = c.p.record_sha256.as_deref() != Some(&l.record_sha) || c.p.reference_sha256 != l.reference_sha;
         c.record = l.record;
         c.cam = l.cam;
+        c.lens = l.lens;
         c.monitor = l.monitor;
         c.unmonitored = l.unmonitored.clone();
         c.busy = false;
@@ -750,6 +783,78 @@ mod tests {
         let e = c.confirm("S1", "bob").unwrap_err();
         assert!(e.contains("does not watch"), "{e}");
         assert!(!c.zone_ok("S1").unwrap().0);
+    }
+
+    fn with_distortion(d: Value) -> Value {
+        let mut r = record("CAM-01", 0.0, "PROPOSED");
+        r["calibration"]["intrinsics"]["cx"] = json!(W as f64 / 2.0);
+        r["calibration"]["intrinsics"]["cy"] = json!(H as f64 / 2.0);
+        if !d.is_null() {
+            r["calibration"]["intrinsics"]["distortion"] = d;
+        }
+        r
+    }
+
+    #[test]
+    fn distortion_none_or_missing_is_a_pinhole() {
+        for d in [json!(null), json!("none")] {
+            let (_, lens) = cam_from_record(&with_distortion(d)).unwrap();
+            assert!(lens.is_none());
+        }
+        // a pinhole site grounds with no lens at all
+        let (dir, state) = setup("nolens", with_distortion(json!("none")));
+        let c = load(&dir, &state);
+        assert!(c.runtime_lens("S1").is_none());
+    }
+
+    #[test]
+    fn unknown_distortion_model_is_an_error() {
+        for d in [json!({"model": "fisheye", "k1": 0.1, "k2": 0.0}), json!({"k1": 0.1}), json!("radial"), json!(3)] {
+            let e = cam_from_record(&with_distortion(d.clone())).unwrap_err();
+            assert!(e.contains("distortion"), "{d}: {e}");
+        }
+        let e = cam_from_record(&with_distortion(json!({"model": "radial", "k1": "x", "k2": 0.0}))).unwrap_err();
+        assert!(e.contains("k1"), "{e}");
+        let (dir, state) = setup("badlens", with_distortion(json!({"model": "tangential"})));
+        let e = Calibrations::load(&dir, None, &links(), &state, 1.0, 0.1).err().unwrap();
+        assert!(e.contains("calibration CAM-01") && e.contains("tangential"), "{e}");
+    }
+
+    #[test]
+    fn raw_pixels_near_the_edge_ground_through_the_lens() {
+        let mut rec = with_distortion(json!({"model": "radial", "k1": -0.25, "k2": 0.0, "source": "file"}));
+        // looking 60 degrees down (straight down has no yaw)
+        rec["calibration"]["extrinsics"]["R_world_to_camera"] =
+            json!([[1.0, 0.0, 0.0], [0.0, -0.866_025_403_784_438_6, -0.5], [0.0, 0.5, -0.866_025_403_784_438_6]]);
+        let (cam, lens) = cam_from_record(&rec).unwrap();
+        let lens = lens.expect("radial lens");
+        assert_eq!((lens.k1, lens.cx, lens.f), (-0.25, W as f64 / 2.0, 300.0));
+        let rt = cam.to_runtime();
+        assert!(rt.ground(W as f64 / 2.0, H as f64 / 2.0).is_some());
+        // a deck point whose pinhole image is near the right edge, seen raw through the lens
+        let (up, vp) = (0.95 * W as f64, 0.6 * H as f64);
+        let target = rt.ground(up, vp).unwrap();
+        let (ru, rv) = lens.distort(up, vp);
+        assert!(ru > W as f64 * 0.9 && ru < W as f64, "raw pixel {ru},{rv} should be near the edge");
+        let d = |g: [f64; 2]| ((g[0] - target[0]).powi(2) + (g[1] - target[1]).powi(2)).sqrt();
+        let (uu, uv) = lens.undistort(ru, rv).unwrap();
+        let g = rt.ground(uu, uv).unwrap();
+        assert!(d(g) < 0.01, "undistorted: {g:?} vs {target:?}");
+        let naive = rt.ground(ru, rv).unwrap();
+        assert!(d(naive) > 0.2, "skipping the lens is off by {} m", d(naive));
+        // the engine's integer deck map, as the pipeline feeds it (box undistorted, identity guard)
+        let m = vg360_engine::camera::deck_map(&rt, 1.0, 1.0, &vg360_engine::guard::I3).unwrap();
+        let b = lens.undistort_ibox(
+            &[ru as i64 - 10, rv as i64 - 60, ru.round() as i64 + 10, rv.round() as i64],
+            &vg360_engine::guard::I3,
+            1.0,
+            1.0,
+        );
+        let (x, y) = m.foot(&b).unwrap();
+        let g = [x as f64 / 1000.0, y as f64 / 1000.0];
+        assert!(d(g) < 0.08, "integer map: {g:?} vs {target:?}"); // 1 px of box rounding is ~3 cm here
+        let raw = m.foot(&[ru as i64 - 10, rv as i64 - 60, ru.round() as i64 + 10, rv.round() as i64]).unwrap();
+        assert!(((raw.0 as f64 / 1000.0 - target[0]).abs()) > 0.2, "raw box lookup is wrong: {raw:?}");
     }
 
     #[test]

@@ -173,6 +173,8 @@ pub struct CameraSite {
     pub zones: Vec<Zone>,
     pub px_per_metre: Option<f64>,
     pub camera: Option<(vg360_geom::camera::Camera, (u32, u32))>,
+    /// Radial lens of `camera` (raw detections are undistorted before the deck lookup). None: pinhole.
+    pub lens: Option<crate::lens::RadialLens>,
 }
 
 /// Pixel -> deck-metre homography of a pinhole camera over a flat deck (`vg360_geom::camera::Camera::ground`
@@ -496,10 +498,22 @@ impl CameraPipeline {
         if let Some(p) = site.and_then(|s| s.px_per_metre) {
             geometry.px_per_metre = p;
         }
+        let lens = site.and_then(|s| s.lens);
+        // boxes for the deck lookup: raw, or (lens) undistorted after the guard's compensation
+        let mut grounded: Vec<vg360_core::geometry::IBox> = objs.iter().map(|o| o.0.b).collect();
         let zones = match site.and_then(|s| s.camera.as_ref()) {
             Some((cam, (cw, ch))) => {
                 // calibrated: deck zones (mm); a compensated move composes the ground map with H^-1
-                geometry.deck = deck_map(cam, w as f64 / *cw as f64, h as f64 / *ch as f64, &cur_to_ref);
+                let (sx, sy) = (w as f64 / *cw as f64, h as f64 / *ch as f64);
+                geometry.deck = match &lens {
+                    Some(l) => {
+                        for (g, o) in grounded.iter_mut().zip(&objs) {
+                            *g = l.undistort_ibox(&o.0.b, &cur_to_ref, sx, sy);
+                        }
+                        deck_map(cam, sx, sy, &I3)
+                    }
+                    None => deck_map(cam, sx, sy, &cur_to_ref),
+                };
                 site.map(|s| s.zones.clone()).unwrap_or_default()
             }
             None => {
@@ -537,7 +551,13 @@ impl CameraPipeline {
                 // the box in the calibration view: through the guard's H^-1 (feet mapped, width kept, so a
                 // rotated view does not inflate it), then to calibration pixels
                 let r = to_reference(&cur_to_ref, o.b.map(|v| v as f64));
-                let bx = [r[0] / sx, r[1] / sy, r[2] / sx, r[3] / sy];
+                let mut bx = [r[0] / sx, r[1] / sy, r[2] / sx, r[3] / sy];
+                if let Some(l) = &lens {
+                    match l.undistort_box_cal(bx) {
+                        Some(u) => bx = u,
+                        None => continue,
+                    }
+                }
                 if let Some((_, head_z, tilt, _)) = vg360_scene::scene::box_geometry(cam, bx) {
                     poses.insert(o.id.clone(), falls.step(&o.id, t, head_z, tilt));
                 }
@@ -550,7 +570,7 @@ impl CameraPipeline {
             fallen: poses.iter().filter(|(_, p)| p.fallen).map(|(k, _)| k.clone()).collect(),
         };
         let ppe: Vec<(String, Ppe)> = persons.iter().map(|o| (o.id.clone(), st.ppe[&o.id].1.clone())).collect();
-        let plain: Vec<Obj> = objs.iter().map(|o| o.0.clone()).collect();
+        let plain: Vec<Obj> = objs.iter().zip(&grounded).map(|(o, g)| Obj { b: *g, ..o.0.clone() }).collect();
         let fz = build_merged_frame(&plain, &ppe, &tiles, &zones, &geometry, &sh.merged, camera, t, &HashSet::new(), &extras);
         let decision = route(&fz.frame, &fz.unc, &sh.merged.rules, sh.merged.route_cap);
         let mut rf = decision.runtime_frame.clone();
@@ -588,17 +608,14 @@ impl CameraPipeline {
         Ok(CameraResult {
             tracks: objs
                 .iter()
-                .map(|(o, s)| Track {
+                .zip(&grounded)
+                .map(|((o, s), g)| Track {
                     id: o.id.clone(),
                     cls: CLASS_NAMES[o.cls],
                     b: o.b,
                     score: *s,
                     inside: fz.frame.facts.iter().filter(|f| f.0 == "in" && f.1 == o.id).map(|f| f.2.clone()).collect(),
-                    deck_m: geometry
-                        .deck
-                        .as_ref()
-                        .and_then(|m| m.foot(&o.b))
-                        .map(|(x, y)| [x as f64 / 1000.0, y as f64 / 1000.0]),
+                    deck_m: geometry.deck.as_ref().and_then(|m| m.foot(g)).map(|(x, y)| [x as f64 / 1000.0, y as f64 / 1000.0]),
                     pose: poses.get(&o.id).copied(),
                 })
                 .collect(),

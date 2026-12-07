@@ -56,7 +56,7 @@ pub fn apply(twin: &Value, links: &[(String, String)], nouns: &BTreeMap<String, 
         ));
         out.sites.push((
             name.clone(),
-            CameraSite { zones: zs, px_per_metre: None, camera: Some((tc.camera.clone(), (tc.width, tc.height))) },
+            CameraSite { zones: zs, px_per_metre: None, camera: Some((tc.camera.clone(), (tc.width, tc.height))), lens: None },
         ));
     }
     Ok(out)
