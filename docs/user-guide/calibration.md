@@ -81,7 +81,7 @@ the median and 7–23 cm at p90. The GA scale was recovered to within 0.2 %.
 | `overlay_<camera>.png` | the camera's background: detected lines in **red**, the GA drawing projected through the calibration in **green** |
 | `reference_<camera>.png` | the background the tamper monitor compares live frames against |
 | `deck_coverage.svg` | the deck plan: each camera's coverage, equipment, blind spots (hatched) |
-| `report.json` | reference tag, held-out tags, checkpoints, GA scale and alignment, tag poses |
+| `report.json` | reference tag, held-out tags, `unlinked_cameras` (`{camera, reason}` per camera left out), checkpoints, GA scale and alignment, tag poses |
 
 `twin_cameras.json` also carries the run's `report`. Its `ga_skipped` is set when the GA drawing could not
 be used (fewer than 2 calibrated cameras carry a GA mast mark): the plan frame then comes from the tags

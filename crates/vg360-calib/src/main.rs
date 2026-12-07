@@ -68,7 +68,18 @@ fn main() {
                 let ga: serde_json::Value =
                     serde_json::from_str(&std::fs::read_to_string(&ga_p).map_err(|e| format!("{ga_p}: {e}"))?)
                         .map_err(|e| format!("{ga_p}: {e}"))?;
-                let frames = load_frames(Path::new(&arg(&args, "--frames").ok_or(usage)?))?;
+                let frames_dir = arg(&args, "--frames").ok_or(usage)?;
+                let frames = load_frames(Path::new(&frames_dir))?;
+                let mounts: Vec<&str> = ga["camera_mounts"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|m| m["camera_id"].as_str()).collect())
+                    .unwrap_or_default();
+                for m in mounts.iter().filter(|m| !frames.contains_key(**m)) {
+                    eprintln!("warning: GA mount {m} has no frames folder in {frames_dir}");
+                }
+                for c in frames.keys().filter(|c| !mounts.is_empty() && !mounts.contains(&c.as_str())) {
+                    eprintln!("warning: frames folder {c} has no camera_mounts entry in the GA (its mast mark is not used)");
+                }
                 let out = PathBuf::from(arg(&args, "--out").ok_or(usage)?);
                 std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
                 let mut o = Options::default();
@@ -107,6 +118,9 @@ fn main() {
                             .map(|a| format!(" · review: {}", a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join("; ")))
                             .unwrap_or_default()
                     );
+                }
+                for u in &s.unlinked {
+                    eprintln!("[{}] UNLINKED · {}", u.camera, u.reason);
                 }
                 let title = format!("{} {}", s.model.site, s.model.deck);
                 std::fs::write(out.join("deck_coverage.svg"), vg360_calib::overlay::plan_svg(&s.model, &twin, &title))
