@@ -13,6 +13,7 @@ pub mod coverage;
 pub mod ga;
 pub mod geom;
 pub mod guard;
+pub mod lens;
 pub mod lm;
 pub mod lsd;
 pub mod overlay;

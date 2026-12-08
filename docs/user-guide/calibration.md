@@ -46,7 +46,7 @@ deck: walkable 756.3 m², covered 61.7 %, 5 blind spot(s); 6.4 s -> calib/
 
 Per camera, the run goes through these steps:
 
-1. **Temporal median** of the snapshots.
+1. **Temporal median** of the snapshots, then **lens straightening** (see [Lens distortion](#lens-distortion)).
 2. **Line segments** with LSD, using OpenCV's defaults, and duplicates merged.
 3. **Vanishing points** by sequential RANSAC. They give the focal length (Lean `focal_from_orthogonal_vps`),
    the world-up direction, and the deck-axis directions.
@@ -78,10 +78,10 @@ the median and 7–23 cm at p90. The GA scale was recovered to within 0.2 %.
 | file | what |
 |---|---|
 | `twin_cameras.json` | `vg360.twin-cameras/v1`: per camera its intrinsics, extrinsics, the plan↔image homographies, quality (tags, RMS, checkpoints, GA match, review reasons), coverage (FOV polygon, range, overlaps) and a guard reference; site coverage (walkable area, covered shares, blind spots) |
-| `overlay_<camera>.png` | the camera's background: detected lines in **red**, the GA drawing projected through the calibration in **green** |
-| `reference_<camera>.png` | the background the tamper monitor compares live frames against |
+| `overlay_<camera>.png` | the camera's background (the straightened median when a lens is used): detected lines in **red**, the GA drawing projected through the calibration in **green** |
+| `reference_<camera>.png` | the background the tamper monitor compares live frames against. Always the **raw** median, never the straightened one, because live frames are raw |
 | `deck_coverage.svg` | the deck plan: each camera's coverage, equipment, blind spots (hatched) |
-| `report.json` | reference tag, held-out tags, `unlinked_cameras` (`{camera, reason}` per camera left out), checkpoints, GA scale and alignment, tag poses |
+| `report.json` | per-camera `lens` (coefficients, source, plumb-line score curve), reference tag, held-out tags, `unlinked_cameras` (`{camera, reason}` per camera left out), checkpoints, GA scale and alignment, tag poses |
 
 `twin_cameras.json` also carries the run's `report`. Its `ga_skipped` is set when the GA drawing could not
 be used (fewer than 2 calibrated cameras carry a GA mast mark): the plan frame then comes from the tags
@@ -92,6 +92,70 @@ alone, the reason is added to every camera's review reasons, and the Calibration
 *Green GA lines on the red detected lines: the calibration fits.*
 
 ![Deck coverage](img/11-deck-coverage.png)
+
+## Lens distortion
+
+Wide-angle CCTV lenses bend straight edges (barrel distortion). A pinhole calibration of such a camera gets
+a biased focal length and can lose the tag chain between cameras. `vg360-calib` therefore straightens the
+temporal median first and runs everything else (lines, vanishing points, tags, adjustment, GA alignment,
+coverage, overlay) on the straightened image, so the pinhole maths is unchanged.
+
+The model is OpenCV's radial one, `x_d = x_u (1 + k1 r² + k2 r⁴)`, with `r` the radius normalised by the focal
+length about the image centre. Where the coefficients come from, per camera:
+
+1. **A lens file**, `--lens lens.json`: `{"CAM-01": {"k1": -0.21, "k2": 0.0}, "default": {"k1": -0.15}}`.
+   The camera's own entry wins, then `"default"`. The coefficients are OpenCV's, so they apply to the focal
+   length found by the calibration.
+2. **The plumb-line estimate** (default). The straight edges of the deck, equipment and tile joints are
+   traced on the raw median and fitted by lines for each candidate k1 (a coarse grid from -0.6 to +0.1 in
+   half-diagonal units, then a golden-section refinement). The k1 under which the most edge fragments fall
+   on common straight lines wins. It is **accepted only if its score beats k1 = 0 by at least 10 %**;
+   otherwise the camera is treated as pinhole. On the undistorted synthetic deck the gain is 0-2 %, on
+   barrel-distorted ones 14-30 %. Only k1 is estimated. `--no-lens-estimate` turns it off.
+3. **Nothing**: pinhole, as before.
+
+The coefficient is converted to OpenCV units with the final focal length. The status line shows it,
+`... · lens k1 -0.152 (plumb-line)`, and `twin_cameras.json` records it in the intrinsics:
+
+```json
+"intrinsics": {"f_px": 877.3, "cx": 640.0, "cy": 360.0,
+               "distortion": {"model": "radial", "k1": -0.152, "k2": 0.0, "source": "plumb-line"}}
+```
+
+`source` is `file` or `plumb-line`. With no lens the field stays the string `"none"`. `report.json` has a
+`lens` object per camera with the coefficients, the source and the plumb-line score curve.
+
+Things to know:
+
+* `reference_<camera>.png` is the **raw** median, because the tamper monitor compares raw live frames with it.
+  `overlay_<camera>.png` is drawn on the straightened median, so its lines are straight by construction.
+* The intrinsics describe the **straightened** image: a pixel from the camera must be undistorted with
+  the recorded k1/k2 before the homographies or the pinhole model are applied to it.
+* `vg360-server` reads `intrinsics.distortion` (`"none"`, absent, or the `radial` object; any other model is
+  refused when the calibration is loaded) and undistorts each detection box (feet, width, head row) before
+  the deck lookup, after the tamper guard's compensation. The deck map itself stays a homography.
+* The tamper guard's rotation reading (`deck_shift_from_homography`) still treats raw pixels as pinhole
+  pixels. It is accurate for small shifts near the image centre and degrades toward the edges of a strongly
+  distorted lens.
+* A radial model folds back on itself at `1 + 3 k1 r² = 0`. If that radius is inside the frame (for example
+  k1 = -0.3 with a 760 px focal length at 1280 × 720) the corners cannot be straightened, and the plumb-line
+  estimate may be rejected. Pass the coefficient with `--lens` in that case.
+* Tags that the straightened median loses (resampling blurs small ones) are looked for on the raw median
+  and their corners are moved through the lens.
+
+To look at a camera's lens before calibrating, run the estimate on its own:
+
+```bash
+vg360-calib lens --frames snapshots/ --out lens_check/ [--curve]
+```
+
+```
+CAM-01 k1_d -0.173 (half-diagonal 734.3 px units) score gain +23.8 % · VP f 880 px -> k1 -0.249 (OpenCV)
+```
+
+`k1_d` is in half-diagonal units (no focal length is known yet); the vanishing-point focal length of the
+straightened median converts it to OpenCV's k1. It writes `raw_<camera>.png` and `undistorted_<camera>.png`
+so you can check that the deck edges are straight. `--curve` also prints the score curve.
 
 ## Use it on the site
 

@@ -11,6 +11,7 @@ pub mod camera;
 pub mod fall;
 pub mod frame;
 pub mod guard;
+pub mod lens;
 pub mod models;
 pub mod ov;
 

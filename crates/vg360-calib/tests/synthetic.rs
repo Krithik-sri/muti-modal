@@ -2,8 +2,9 @@
 //! every camera is calibrated from its frames and the AprilTags alone, and its deck error against the
 //! true camera must be below the notebook's success threshold (`success_p90_m` = 0.25 m).
 //!
-//!     python tools/calib_synthetic.py /tmp/calib_syn
-//!     VG360_CALIB_DATA=/tmp/calib_syn cargo test -p vg360-calib --test synthetic -- --nocapture
+//!     python tools/calib_synthetic.py /tmp/calib_syn --ba
+//!     python tools/calib_synthetic.py /tmp/calib_syn_dist --k1 -0.25   # barrel-distorted deck (lens test)
+//!     VG360_CALIB_DATA=/tmp/calib_syn VG360_CALIB_DATA_DIST=/tmp/calib_syn_dist cargo test --release -p vg360-calib --test synthetic -- --ignored --nocapture
 use serde_json::Value;
 use std::collections::BTreeMap;
 use vg360_calib::calibrate::{calibrate_with_tags, Frames};
@@ -32,11 +33,10 @@ fn m3(v: &Value) -> M3 {
 }
 
 #[test]
+#[ignore = "needs VG360_CALIB_DATA (python tools/calib_synthetic.py DIR --ba)"]
 fn calibrates_the_notebook_synthetic_deck_from_apriltags() {
-    let Ok(dir) = std::env::var("VG360_CALIB_DATA") else {
-        eprintln!("VG360_CALIB_DATA not set: skipping (python tools/calib_synthetic.py DIR)");
-        return;
-    };
+    let dir = std::env::var("VG360_CALIB_DATA")
+        .expect("VG360_CALIB_DATA is not set (generate with: python tools/calib_synthetic.py DIR --ba)");
     let dir = std::path::PathBuf::from(dir);
     let ga: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("ga_deck.json")).unwrap()).unwrap();
     let truth: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("truth.json")).unwrap()).unwrap();
@@ -50,7 +50,7 @@ fn calibrates_the_notebook_synthetic_deck_from_apriltags() {
         frames.insert(cid.clone(), Frames { w, h, frames: imgs.into_iter().map(|x| x.2).collect() });
     }
     let t0 = std::time::Instant::now();
-    let res = calibrate_with_tags(&frames, &meta, 0.25, &GateCfg::default()).expect("calibration");
+    let res = calibrate_with_tags(&frames, &meta, 0.25, &GateCfg::default(), &Default::default()).expect("calibration");
     eprintln!(
         "calibrated {} cameras in {:.1} s; reference tag {}, held out {:?}",
         res.cameras.len(),
@@ -111,10 +111,13 @@ fn calibrates_the_notebook_synthetic_deck_from_apriltags() {
 /// `tools/calib_synthetic.py --ba`) through the Rust initialisation + bundle adjustment: the cameras
 /// must agree with the notebook's scipy solution.
 #[test]
+#[ignore = "needs VG360_CALIB_DATA (python tools/calib_synthetic.py DIR --ba)"]
 fn bundle_adjustment_matches_the_notebook_on_its_observations() {
-    let Ok(dir) = std::env::var("VG360_CALIB_DATA") else { return };
+    let dir = std::env::var("VG360_CALIB_DATA")
+        .expect("VG360_CALIB_DATA is not set (generate with: python tools/calib_synthetic.py DIR --ba)");
     let p = std::path::PathBuf::from(dir).join("notebook_ba.json");
-    let Ok(t) = std::fs::read_to_string(&p) else { return };
+    let t = std::fs::read_to_string(&p)
+        .unwrap_or_else(|e| panic!("{} missing ({e}); regenerate the data with the --ba flag", p.display()));
     let nb: Value = serde_json::from_str(&t).unwrap();
     let ga: Value = serde_json::from_str(&std::fs::read_to_string(p.with_file_name("ga_deck.json")).unwrap()).unwrap();
     let meta = tag_meta(&ga);
@@ -183,5 +186,43 @@ fn bundle_adjustment_matches_the_notebook_on_its_observations() {
             stats[c].rms_px
         );
         assert!(dc < 0.05, "{c}: camera centre differs from the notebook's by {dc:.3} m");
+    }
+}
+
+/// Barrel-distorted deck (`tools/calib_synthetic.py DIR --k1 -0.25`): the plumb-line lens estimate has to
+/// straighten the frames so that every camera chains to the reference tag and f and k1 come out right.
+#[test]
+#[ignore = "needs VG360_CALIB_DATA_DIST (python tools/calib_synthetic.py DIR --k1 -0.25)"]
+fn calibrates_a_barrel_distorted_deck_and_recovers_the_lens() {
+    let dir = std::env::var("VG360_CALIB_DATA_DIST")
+        .expect("VG360_CALIB_DATA_DIST is not set (generate with: python tools/calib_synthetic.py DIR --k1 -0.25)");
+    let dir = std::path::PathBuf::from(dir);
+    let ga: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("ga_deck.json")).unwrap()).unwrap();
+    let truth: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("truth.json")).unwrap()).unwrap();
+    let k1_true = truth["k1"].as_f64().expect("truth.json has no k1: data was not made with --k1");
+    let mut frames = BTreeMap::new();
+    for cid in truth["cameras"].as_object().unwrap().keys() {
+        let mut paths: Vec<_> = std::fs::read_dir(dir.join(cid)).unwrap().map(|e| e.unwrap().path()).collect();
+        paths.sort();
+        let imgs: Vec<_> = paths.iter().map(|p| load_gray(p)).collect();
+        let (w, h) = (imgs[0].0, imgs[0].1);
+        frames.insert(cid.clone(), Frames { w, h, frames: imgs.into_iter().map(|x| x.2).collect() });
+    }
+    let out = vg360_calib::site::calibrate_site(&ga, &frames, &vg360_calib::site::Options::default()).expect("calibration");
+    assert!(out.unlinked.is_empty(), "unlinked {:?}", out.unlinked);
+    assert_eq!(out.cameras.len(), frames.len(), "every camera calibrated");
+    for (cid, c) in &out.cameras {
+        let f_true = truth["cameras"][cid]["f"].as_f64().unwrap();
+        let f_err = 100.0 * (c.cam.f / f_true - 1.0);
+        let state = c.record["calibration"]["state"].as_str().unwrap();
+        eprintln!(
+            "[{cid}] {state}, f {:.1} (true {f_true:.1}, {f_err:+.2} %), k1 {:+.3} (true {k1_true:+.3}, {})",
+            c.cam.f,
+            c.lens.k1,
+            c.lens.source.as_str()
+        );
+        assert_ne!(state, "UNLINKED");
+        assert!(f_err.abs() < 1.5, "{cid}: f error {f_err:+.2} %");
+        assert!((c.lens.k1 - k1_true).abs() < 0.05, "{cid}: k1 {:+.3} vs true {k1_true:+.3}", c.lens.k1);
     }
 }

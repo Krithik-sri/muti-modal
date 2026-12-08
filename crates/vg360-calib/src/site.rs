@@ -20,18 +20,31 @@ pub struct Options {
     pub coverage_cell_m: f64,
     /// refine each camera on the GA lines after the alignment
     pub ga_refine: bool,
+    /// lens file entries and the plumb-line switch
+    pub lens: crate::lens::LensOpts,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { holdout_frac: 0.25, gate: GateCfg::default(), min_person_px: 48.0, coverage_cell_m: 0.10, ga_refine: true }
+        Options {
+            holdout_frac: 0.25,
+            gate: GateCfg::default(),
+            min_person_px: 48.0,
+            coverage_cell_m: 0.10,
+            ga_refine: true,
+            lens: Default::default(),
+        }
     }
 }
 
 pub struct CameraOut {
     pub cam: Cam,
     pub record: Value,
+    /// undistorted median (overlay background)
     pub median: Vec<u8>,
+    /// raw median: the tamper-monitor reference
+    pub median_raw: Vec<u8>,
+    pub lens: crate::lens::LensResult,
     pub lines: Vec<[f64; 4]>,
 }
 
@@ -84,7 +97,7 @@ fn m3json(m: &crate::geom::M3, d: i32) -> Value {
 /// Run the whole site.
 pub fn calibrate_site(ga: &Value, frames: &BTreeMap<String, Frames>, o: &Options) -> Result<SiteOut, String> {
     let meta = tag_meta(ga)?;
-    let res: SiteResult = calibrate_with_tags(frames, &meta, o.holdout_frac, &o.gate)?;
+    let res: SiteResult = calibrate_with_tags(frames, &meta, o.holdout_frac, &o.gate, &o.lens)?;
     let model_du = Model::from_ga(ga, 1.0)?;
     let (use_ga, ga_skipped) = ga_usable(&model_du, &res);
     let ga_skipped = ga_skipped.map(|w| match res.unlinked.as_slice() {
@@ -97,7 +110,7 @@ pub fn calibrate_site(ga: &Value, frames: &BTreeMap<String, Frames>, o: &Options
     let mut cams: BTreeMap<String, Cam> = res.cameras.iter().map(|(c, r)| (c.clone(), r.cam.clone())).collect();
     let mut tags = res.tags.clone();
     let mut report = json!({"reference_tag": res.reference_tag, "holdout_tags": res.holdout, "unlinked_cameras": res.unlinked,
-                            "ga_skipped": ga_skipped});
+                            "ga_skipped": ga_skipped, "lens": {}});
     let model = if use_ga {
         let lines: BTreeMap<String, Vec<[f64; 4]>> = res.cameras.iter().map(|(c, r)| (c.clone(), r.lines.clone())).collect();
         let al = align_ga_to_tags(&cams, &lines, &model_du)?;
@@ -159,6 +172,7 @@ pub fn calibrate_site(ga: &Value, frames: &BTreeMap<String, Frames>, o: &Options
     for (cid, cam) in &cams {
         let r = &res.cameras[cid];
         let k = cam.k();
+        let lens = r.lens.at_focal(cam.f, cam.size.0 as usize, cam.size.1 as usize);
         let (yaw, pitch, roll) = ypr_from_r(&cam.r);
         let h = ground_homography(&k, &cam.r, &cam.c);
         let hi = h.try_inverse().unwrap_or(h);
@@ -166,6 +180,7 @@ pub fn calibrate_site(ga: &Value, frames: &BTreeMap<String, Frames>, o: &Options
         q["vp_focal_px"] = json!(round(r.vp.f, 1));
         q["vp_pitch_deg"] = json!(round(r.vp.pitch_deg, 2));
         q["vp_roll_deg"] = json!(round(r.vp.roll_deg, 2));
+        report["lens"][cid] = lens.report_json();
         q["has_vertical_vp"] = json!(r.vp.vertical);
         q["scale_source"] = json!(if use_ga { "apriltags + GA drawing" } else { "apriltags (no GA)" });
         q["ga_scale_m_per_du"] = json!(model.scale_m_per_du);
@@ -186,7 +201,7 @@ pub fn calibrate_site(ga: &Value, frames: &BTreeMap<String, Frames>, o: &Options
                 "state": if reasons.is_empty() { "PROPOSED" } else { "NEEDS_REVIEW" },
                 "method": "LSD lines -> vanishing points -> AprilTag bundle adjustment (+ GA line alignment) [vg360-calib]",
                 "image_size": [cam.size.0, cam.size.1],
-                "intrinsics": {"f_px": round(cam.f, 2), "cx": k[(0, 2)], "cy": k[(1, 2)], "distortion": "none"},
+                "intrinsics": {"f_px": round(cam.f, 2), "cx": k[(0, 2)], "cy": k[(1, 2)], "distortion": lens.distortion_json()},
                 "extrinsics": {"position_m": [round(cam.c[0], 3), round(cam.c[1], 3), round(cam.c[2], 3)],
                                "yaw_deg": round(yaw.to_degrees(), 3), "pitch_down_deg": round(pitch.to_degrees(), 3),
                                "roll_deg": round(roll.to_degrees(), 3), "R_world_to_camera": m3json(&cam.r, 6)},
@@ -198,7 +213,17 @@ pub fn calibrate_site(ga: &Value, frames: &BTreeMap<String, Frames>, o: &Options
             "guard_reference": {"lines": sl.iter().map(|s| s.map(|v| round(v, 1))).collect::<Vec<_>>(),
                                 "vps": r.vp.vps.iter().map(|v| [round(v[0], 6), round(v[1], 6), round(v[2], 6)]).collect::<Vec<_>>()},
         });
-        out.insert(cid.clone(), CameraOut { cam: cam.clone(), record, median: r.median.clone(), lines: r.lines.clone() });
+        out.insert(
+            cid.clone(),
+            CameraOut {
+                cam: cam.clone(),
+                record,
+                median: r.median.clone(),
+                median_raw: r.median_raw.clone(),
+                lens,
+                lines: r.lines.clone(),
+            },
+        );
     }
     let mut site = sum.json.clone();
     site["object_type"] = json!("DeckCoverage");
@@ -320,6 +345,8 @@ mod tests {
                 vp,
                 lines: vec![],
                 median: vec![],
+                median_raw: vec![],
+                lens: crate::lens::LensResult::none(),
                 review_reasons: vec![],
                 checkpoints: vec![],
             };

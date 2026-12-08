@@ -353,7 +353,7 @@ pub fn load(path: &Path) -> Result<(SiteCfg, Vec<Camera>, Vec<(String, CameraSit
         if c.calibration.is_some() && cfg.calibration.is_none() {
             return Err(err("`calibration` needs a [calibration] section (dir = vg360-calib's output)"));
         }
-        sites.push((c.name.clone(), CameraSite { zones: z, px_per_metre: c.px_per_metre, camera: None }));
+        sites.push((c.name.clone(), CameraSite { zones: z, px_per_metre: c.px_per_metre, camera: None, lens: None }));
     }
     if inline {
         owner_only(path)?;

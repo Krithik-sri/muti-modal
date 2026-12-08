@@ -1,7 +1,8 @@
 //! `calibrate_with_tags`: temporal median → LSD lines → vanishing points (focal, up, deck-axis
 //! directions) → AprilTag detection → hold-out choice → chained PnP → joint bundle adjustment →
 //! checkpoints → quality gate.
-use crate::geom::Cam;
+use crate::geom::{Cam, V2};
+use crate::lens::{self, LensOpts, LensResult, LensSource};
 use crate::tags::{self, CamInfo, CamStats, Checkpoint, GateCfg, Mount, Obs, TagMeta, TagPose};
 use crate::vp::{self, Seg, VpCamera};
 use std::collections::BTreeMap;
@@ -18,7 +19,11 @@ pub struct CameraResult {
     pub stats: CamStats,
     pub vp: VpCamera,
     pub lines: Vec<Seg>,
+    /// median of the undistorted frames (what every estimate ran on)
     pub median: Vec<u8>,
+    /// median of the raw frames (what live frames look like: the tamper reference)
+    pub median_raw: Vec<u8>,
+    pub lens: LensResult,
     pub review_reasons: Vec<String>,
     pub checkpoints: Vec<Checkpoint>,
 }
@@ -101,28 +106,80 @@ pub struct SiteResult {
     pub checkpoints: Vec<Checkpoint>,
 }
 
+/// The lens of one camera and its straightened median: the lens file's entry (this camera, else
+/// "default"), else the plumb-line estimate unless disabled, else none.
+pub fn resolve_lens(cid: &str, med_raw: &[u8], w: usize, h: usize, o: &LensOpts) -> (LensResult, Vec<u8>) {
+    let size = (w as u32, h as u32);
+    if let Some(l) = o.entry(cid) {
+        // the file's k are per focal length: iterate f from the vanishing points of the straightened image
+        let mut f = w as f64;
+        let mut med = med_raw.to_vec();
+        for _ in 0..3 {
+            let (kd1, kd2) = lens::cv_to_kd(l.k1, l.k2, f, w, h);
+            med = lens::undistort_gray(med_raw, w, h, kd1, kd2);
+            let lines = vp::lsd_lines(&med, w, h);
+            let vps = vp::find_vanishing_points(&lines, 4, 3000, 1.5, 0.05, 0);
+            let fv = vp::camera_from_vps(&vps, &lines, size, None).f;
+            if fv.is_finite() && fv > 0.3 * w as f64 && fv < 4.0 * w as f64 {
+                f = fv;
+            }
+        }
+        let (kd1, kd2) = lens::cv_to_kd(l.k1, l.k2, f, w, h);
+        let r = LensResult { k1: l.k1, k2: l.k2, source: LensSource::File, kd1, kd2, plumb: None };
+        return (r, med);
+    }
+    if o.estimate {
+        let fit = lens::estimate_plumb(med_raw, w, h);
+        let med = lens::undistort_gray(med_raw, w, h, fit.kd1, 0.0);
+        let source = if fit.accepted() { LensSource::PlumbLine } else { LensSource::None };
+        return (LensResult { k1: 0.0, k2: 0.0, source, kd1: fit.kd1, kd2: 0.0, plumb: Some(fit) }, med);
+    }
+    (LensResult::none(), med_raw.to_vec())
+}
+
 pub fn calibrate_with_tags(
     frames: &BTreeMap<String, Frames>,
     meta: &BTreeMap<u32, TagMeta>,
     holdout_frac: f64,
     gate: &GateCfg,
+    lens_opts: &LensOpts,
 ) -> Result<SiteResult, String> {
     let mut obs: Obs = BTreeMap::new();
     let mut info = BTreeMap::new();
-    let mut per: BTreeMap<String, (VpCamera, Vec<Seg>, Vec<u8>)> = BTreeMap::new();
+    /// per camera: VP camera, LSD lines, undistorted median, raw median, lens
+    type PerCam = (VpCamera, Vec<Seg>, Vec<u8>, Vec<u8>, LensResult);
+    let mut per: BTreeMap<String, PerCam> = BTreeMap::new();
     for (cid, f) in frames {
         let refs: Vec<&[u8]> = f.frames.iter().map(|v| v.as_slice()).collect();
         if refs.is_empty() {
             return Err(format!("{cid}: no frames"));
         }
-        let med = vp::temporal_median(&refs);
+        let med_raw = vp::temporal_median(&refs);
+        let (lens, med) = resolve_lens(cid, &med_raw, f.w, f.h, lens_opts);
         let lines = vp::lsd_lines(&med, f.w, f.h);
         let size = (f.w as u32, f.h as u32);
         let vps = vp::find_vanishing_points(&lines, 4, 3000, 1.5, 0.05, 0);
         let vc = vp::camera_from_vps(&vps, &lines, size, None);
-        obs.insert(cid.clone(), tags::detect_tags(&med, f.w, f.h, meta));
+        let mut det = tags::detect_tags(&med, f.w, f.h, meta);
+        if lens.used() {
+            // resampling blurs small tags: those the straightened median loses are taken from the raw median
+            // and their corners moved through the lens
+            for (id, q) in tags::detect_tags(&med_raw, f.w, f.h, meta) {
+                if det.contains_key(&id) {
+                    continue;
+                }
+                let m: Option<Vec<V2>> = q
+                    .iter()
+                    .map(|p| lens::undistort_pixel(p[0], p[1], f.w, f.h, lens.kd1, lens.kd2).map(|(x, y)| V2::new(x, y)))
+                    .collect();
+                if let Some(m) = m {
+                    det.insert(id, [m[0], m[1], m[2], m[3]]);
+                }
+            }
+        }
+        obs.insert(cid.clone(), det);
         info.insert(cid.clone(), CamInfo::from_vp(&vc, size));
-        per.insert(cid.clone(), (vc, lines, med));
+        per.insert(cid.clone(), (vc, lines, med, med_raw, lens));
     }
     let holdout = tags::choose_holdout(&obs, meta, holdout_frac, 7);
     let obs_fit: Obs = obs
@@ -143,7 +200,8 @@ pub fn calibrate_with_tags(
     let flags = tags::tag_quality_gate(&stats, &cams, &rows, gate);
     let mut cameras = BTreeMap::new();
     for (cid, cam) in cams {
-        let (vc, lines, med) = per.remove(&cid).unwrap();
+        let (vc, lines, med, median_raw, lens) = per.remove(&cid).unwrap();
+        let lens = lens.at_focal(cam.f, frames[&cid].w, frames[&cid].h);
         cameras.insert(
             cid.clone(),
             CameraResult {
@@ -154,6 +212,8 @@ pub fn calibrate_with_tags(
                 vp: vc,
                 lines,
                 median: med,
+                median_raw,
+                lens,
             },
         );
     }
