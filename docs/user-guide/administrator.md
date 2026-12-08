@@ -43,6 +43,9 @@ pip install openvino
 export LD_LIBRARY_PATH=$(python -c "import openvino, os; print(os.path.join(os.path.dirname(openvino.__file__), 'libs'))")
 ```
 
+On a Raspberry Pi 5 (ARM64), follow [Running on a Raspberry Pi 5](raspberry-pi.md) instead: hardware,
+sizing, OpenVINO for ARM64 and a systemd service.
+
 Unzip the notebook's `vg360_bundle.zip` next to the site file, for example as `/opt/vg360/bundle/`.
 
 ## The site file

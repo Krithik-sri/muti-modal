@@ -8,7 +8,8 @@ and a rule gate that sounds only approved, MCC-validated rules.
 **User guide** ([docs/user-guide](docs/user-guide/README.md), with screenshots):
 [operators](docs/user-guide/operator.md) ·
 [rules, approvals and the MCC gate](docs/user-guide/rules-and-approval.md) ·
-[camera calibration](docs/user-guide/calibration.md) · [administrators](docs/user-guide/administrator.md) · [API](docs/user-guide/api.md) ·
+[camera calibration](docs/user-guide/calibration.md) · [administrators](docs/user-guide/administrator.md) ·
+[Raspberry Pi 5](docs/user-guide/raspberry-pi.md) · [API](docs/user-guide/api.md) ·
 [troubleshooting](docs/user-guide/troubleshooting.md)
 
 ![Operator console: overview](docs/user-guide/img/03-overview.jpg)

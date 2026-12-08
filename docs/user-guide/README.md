@@ -8,6 +8,7 @@ This guide covers the VisionGuard360 operator console (`vg360-server`) and who d
 | [Rules, approvals and the MCC gate](rules-and-approval.md) | HSE engineers, rule authors and approvers | why a rule is *armed* or in *shadow*, four-eyes approval in iogp-editor, validation with MCC, the site rules (PPE, fire/smoke, line of fire, edge, lift, fall) |
 | [Camera calibration](calibration.md) | site engineers | calibrating cameras from snapshots, AprilTags and the GA drawing with `vg360-calib`, confirming calibrations, the calibration guard |
 | [Administrator guide](administrator.md) | site IT / system engineers | installing, `site.toml`, cameras, users and roles, API keys, TLS, the Rig Twin and deck calibration, the camera guard, evidence and audit |
+| [Raspberry Pi 5](raspberry-pi.md) | site IT / system engineers | hardware spec, where a Pi may go on a rig, camera settings, sizing (`cameras × fps` against measured `ms`), install, systemd service, checks |
 | [API guide](api.md) | integrators | the OpenAI-compatible `POST /v1/chat/completions`, API keys, the result format, the live and evidence endpoints |
 | [Troubleshooting](troubleshooting.md) | everyone | sign-in problems, `403`s, cameras that pause, rules that never sound |
 
