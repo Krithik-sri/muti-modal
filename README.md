@@ -52,6 +52,18 @@ crates/vg360-server   OpenAI-compatible GET /v1/models, POST /v1/chat/completion
    proves a certain value equals the Boolean outcome under every completion.
 7. **iogp-runtime** ([test1_logpeditor](https://github.com/dhaneshkk/test1_logpeditor)), one engine per camera,
    applies `min_seconds`, grace and cooldown to the policy-resolved frame and returns alerts with proofs.
+8. **Phone possession** (optional, `bundle.json` `phone`): every `every` frames while persons are tracked,
+   YOLOMIT wholebody28 finds hands (class 23) on the colour frame and PPC
+   ([PINTO0309/PPC](https://github.com/PINTO0309/PPC), 48×48) scores each 2.5× hand crop
+   `[no_possession, possession]`. Each hand goes to the person track whose box holds its centre; a person's
+   answer is their best hand's possession probability. The answers go through iogp-runtime's
+   **scored-choice bridge**, which turns them into `hold` facts for `PHONE_RA` with a per-rule threshold.
+   A person with no visible hand gets no answer, an abstention: the last confident answer holds for
+   `hold_seconds` (1.5 s: the detector runs once a second at 5 fps), then it is dropped (`suppress`), so
+   a hidden hand never raises. The preprocessing is PPC's own (OpenCV `INTER_LINEAR`, the 2.5× crop):
+   `tools/phone_reference.py` runs PPC's Python pipeline, and `crates/vg360-engine/tests/phone.rs` checks
+   the Rust port against it (same hand boxes, possession within 0.02). Cost: one 640×480 YOLOMIT pass
+   (about 18 ms on the CPU this was measured on) per `every` frames, and about 0.5 ms per hand for PPC.
 
 **Site rules** (in the notebook's `EXTRA_RULES`, so in `config.json`):
 
@@ -61,6 +73,7 @@ crates/vg360-server   OpenAI-compatible GET /v1/models, POST /v1/chat/completion
 | `EDGE` | near (≤ 1 m of) a `height-zone` — the twin's *height* zones | critical |
 | `LIFT` | under a suspended load for 3 s: in a `drop-zone` (the twin's *lift* zones) while the crane signal `suspended_load` is on | critical |
 | `FALL` | a fallen person in a walkway for 2 s | high |
+| `PHONE_RA` | in a restricted area holding a phone for 3 s (PPC answers through the scored-choice bridge) | medium |
 
 **Fall model** (test_clifford's `vg360-scene`): on deck-calibrated cameras each person's box goes through
 `box_geometry` with the camera model → head height and body tilt. *Down* is head < 0.8 m and tilt > 60°; a
@@ -84,6 +97,7 @@ Open `notebooks/vg360_train_export.ipynb` in Colab (one cell) and run it. Sectio
 | `NS_QUICK=1` | 0 | smoke test (small data, few epochs) |
 | `VG360_RUN_CAMERA=0` | 1 | skip section 14 (camera-resolution evaluation through the Python/Rust C-ABI harness) |
 | `VG360_RUN_GEN=0` | 1 | skip section 15 (generalization vs one 6-class YOLOX, 3 seeds) |
+| `VG360_PHONE=0` | 1 | leave the phone path out of the bundle (otherwise 12i downloads YOLOMIT + PPC from PPC's releases, SHA-256 pinned) |
 | `NS_MODELS=ltn_alert` | all four | train only these detector variants (the bundle exports `ltn_alert`) |
 | `NS_CFG='{"epochs": 12, "n_train": 900}'` | — | override any `CFG` entry (JSON), e.g. a mid-size run between QUICK and full |
 
@@ -121,6 +135,28 @@ The assistant message's `content` is a JSON string: `mode` (`frame` or `stream`)
 sources, tiles, uncertain facts, `runtime_events` from iogp-runtime, and per-stage timing. Pictures whose sides
 (rounded down to multiples of 32) both exceed 128 go through the camera pipeline; others are resized to 128.
 Send each camera's frames in time order with `t` in seconds: the runtime is stateful per camera.
+
+### Phone possession: threshold and validation
+
+The synthetic notebook frames have no phones, so `PHONE_RA` ships unvalidated and runs in shadow, like the
+deck rules. A site scores it on its own footage. Collect the camera pipeline's per-person answers (`phone`
+and `scored` in each result) on labelled clips, one line each:
+
+```
+{"group": "CAM-03/2026-12-08/clip-012", "rule": "PHONE_RA", "scores": {"phone_in_hand": 0.83, "no_phone": 0.17}, "alert": true}
+```
+
+then
+
+```
+vg360-server tune-scored --bundle bundle/ --labels review.jsonl --write --validation validation.json
+```
+
+This splits the clips by `group` (never by line: consecutive frames of a clip are nearly the same picture),
+tunes the threshold for MCC on the training groups with the runtime's own decision rule, and reports the
+MCC and confusion matrix on the held-out groups (`--holdout 0.3`, `--seed`). `--write` saves
+`scored_thresholds.json` and points `bundle.json` `phone.thresholds` at it. `--validation` records the
+**held-out** MCC for the gate. Arming still needs four-eyes approval under the default gate.
 
 ## Cameras
 

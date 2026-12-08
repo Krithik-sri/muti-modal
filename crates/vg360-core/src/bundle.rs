@@ -110,6 +110,9 @@ pub struct Bundle {
     pub config: String,
     #[serde(default)]
     pub metrics: serde_json::Value,
+    /// phone possession (YOLOMIT hands -> PPC) through the scored-choice bridge; absent: no phone rule input
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<crate::phone::PhoneCfg>,
     #[serde(skip)]
     pub dir: PathBuf,
 }
@@ -121,6 +124,9 @@ impl Bundle {
         let mut b: Bundle = serde_json::from_str(&txt).map_err(|e| format!("bundle.json: {e}"))?;
         if b.schema != SCHEMA {
             return Err(format!("bundle.json: expected schema {SCHEMA}, found {}", b.schema));
+        }
+        if let Some(p) = &b.phone {
+            p.validate()?;
         }
         b.dir = dir.to_path_buf();
         Ok(b)

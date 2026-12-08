@@ -3,11 +3,14 @@
 //! moved and what is followed, a whole-frame look every `full_every` frames, ByteTrack + Kalman) with
 //! every look cut into model-size crops at FULL resolution, inferred in one OpenVINO batch, decoded +
 //! NMS-ed here and joined with `regions::join` -> PPE per TRACK (cached, staggered refresh) -> gated
-//! fire/smoke tiles (round-robin) -> fusion -> routing -> iogp-runtime per camera.
+//! fire/smoke tiles (round-robin) -> fusion -> routing -> iogp-runtime per camera. With `bundle.phone`, hands on
+//! the colour frame -> PPC answers per person -> the scored-choice bridge, which adds `hold` facts for the
+//! phone rule before the runtime evaluates the frame.
 use crate::fall::{Falls, Pose as FallPose};
 use crate::frame::{PpeOut, Shared};
 use crate::guard::{apply, to_reference, CamGuard, GuardCfg, GuardOut, Mode, I3};
 use crate::ov::{OvModel, Result};
+use crate::phone::HandOut;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
@@ -23,6 +26,7 @@ use vg360_core::geometry::Zone;
 use vg360_core::imageops::{canvas_tiles, luma, Rgb};
 use vg360_core::iogp_runtime::fast::Engine as Runtime;
 use vg360_core::iogp_runtime::reference::AlertEvent;
+use vg360_core::iogp_runtime::scored::{Bridge, Evidence, ScoreIssue, ScoredConfig, Scores};
 use vg360_core::motion::{grid_boxes, motion_grid};
 use vg360_core::routing::{route, Decision};
 use vg360_core::states::{tile_state, Tile, TileState};
@@ -126,7 +130,35 @@ struct Cam {
     tiles: Option<Vec<[f32; 3]>>,
     tmoved: Vec<bool>,
     rt: Runtime,
+    /// scored-choice bridge bound to `rt`'s rules (bundles with `phone`)
+    bridge: Option<Bridge>,
+    /// last possession probability per person track (display)
+    phone_p: HashMap<String, f32>,
     size: (usize, usize),
+}
+
+/// A camera's runtime: plain, or (with `bundle.phone`) bound to the scored-choice bridge, whose rule
+/// relations it rewrites, so it is built from the same rules.
+fn runtime_for(config: &str, b: &Bundle) -> Result<(Runtime, Option<Bridge>)> {
+    let Some(p) = &b.phone else {
+        return Ok((Runtime::from_config(config).map_err(|e| e.to_string())?, None));
+    };
+    let read = |rel: &str| std::fs::read_to_string(b.path(rel)).map_err(|e| format!("{rel}: {e}"));
+    let mut set = vg360_core::iogp_runtime::load_config(config).map_err(|e| e.to_string())?;
+    let sc = ScoredConfig::from_json(&read(&p.scored)?).map_err(|e| e.to_string())?;
+    let q =
+        sc.questions.iter().find(|q| q.id == p.question).ok_or_else(|| format!("{}: no question {:?}", p.scored, p.question))?;
+    if q.present != p.present || q.absent != p.absent {
+        return Err(format!(
+            "{}: question {:?} has choices {:?}/{:?}, bundle.json phone says {:?}/{:?}",
+            p.scored, p.question, q.present, q.absent, p.present, p.absent
+        ));
+    }
+    let mut bridge = Bridge::bind(&sc, &mut set.rules).map_err(|e| e.to_string())?;
+    if let Some(t) = &p.thresholds {
+        bridge.load_thresholds(&read(t)?).map_err(|e| e.to_string())?;
+    }
+    Ok((Runtime::new(set.rules, set.grace_seconds, set.cooldown_seconds), Some(bridge)))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -161,6 +193,18 @@ pub struct CameraResult {
     /// camera guard (when enabled): status, analytics mode, measured shift, guidance
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guard: Option<GuardOut>,
+    /// phone possession probability per person track (last PPC answer; bundles with `phone`)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub phone: BTreeMap<String, f32>,
+    /// this frame's hands, when the hand detector ran
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phone_hands: Option<Vec<HandOut>>,
+    /// scored evidence (scores, threshold, decision path) behind this frame's events
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scored: Vec<Evidence>,
+    /// classifier answers the bridge rejected this frame (counted as abstentions)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scored_issues: Vec<ScoreIssue>,
 }
 
 /// A camera's own site.
@@ -317,6 +361,10 @@ impl CameraPipeline {
             tiles_classified: 0,
             timing: tm,
             guard: Some(guard),
+            phone: BTreeMap::new(),
+            phone_hands: None,
+            scored: vec![],
+            scored_issues: vec![],
         }
     }
 
@@ -342,10 +390,20 @@ impl CameraPipeline {
             self.reset(camera);
         }
         if !self.cams.contains_key(camera) {
-            let rt = Runtime::from_config(&self.config).map_err(|e| e.to_string())?;
+            let (rt, bridge) = runtime_for(&self.config, &sh.bundle)?;
             self.cams.insert(
                 camera.to_string(),
-                Cam { k: 0, prev: None, ppe: HashMap::new(), tiles: None, tmoved: Vec::new(), rt, size: (w, h) },
+                Cam {
+                    k: 0,
+                    prev: None,
+                    ppe: HashMap::new(),
+                    tiles: None,
+                    tmoved: Vec::new(),
+                    rt,
+                    bridge,
+                    phone_p: HashMap::new(),
+                    size: (w, h),
+                },
             );
         }
         let mut tm = BTreeMap::new();
@@ -446,6 +504,26 @@ impl CameraPipeline {
         let live: HashSet<&str> = persons.iter().map(|o| o.id.as_str()).collect();
         st.ppe.retain(|k, _| live.contains(k.as_str()));
         tm.insert("ppe_ms", ms(t1));
+        // ---- phone possession: hands on the colour frame every phone.every frames while persons are tracked;
+        //      frames without a run give no answers (the bridge's hold covers them) ----
+        let tp = Instant::now();
+        let mut phone_answers: Vec<Scores> = Vec::new();
+        let mut phone_hands = None;
+        if let (Some(p), Some(pm)) = (sh.bundle.phone.as_ref(), sh.models.phone.as_mut()) {
+            if !persons.is_empty() && st.k % p.every == 1 % p.every {
+                let pp: Vec<(String, [i64; 4])> = persons.iter().map(|o| (o.id.clone(), o.b)).collect();
+                let run = pm.run(rgb, &pp)?;
+                for a in &run.answers {
+                    if let Some(v) = a.scores.get(&p.present) {
+                        st.phone_p.insert(a.track.clone(), *v as f32);
+                    }
+                }
+                phone_answers = run.answers;
+                phone_hands = Some(run.hands);
+            }
+        }
+        st.phone_p.retain(|k, _| live.contains(k.as_str()));
+        tm.insert("phone_ms", ms(tp));
         // ---- fire/smoke tiles: a tile_every cadence, motion + active + round-robin share ----
         let t2 = Instant::now();
         let (tr, tc) = (h / ft, w / ft);
@@ -582,7 +660,16 @@ impl CameraPipeline {
                 ..Default::default()
             });
         }
+        let mut scored_issues = Vec::new();
+        if let Some(br) = st.bridge.as_mut() {
+            let ids: Vec<&str> = persons.iter().map(|o| o.id.as_str()).collect();
+            scored_issues = br.apply(&mut rf, t, &ids, &phone_answers);
+        }
         let events = st.rt.step(&rf);
+        let scored: Vec<Evidence> = match &st.bridge {
+            Some(br) => events.iter().flat_map(|e| br.evidence_for(&e.rule, &e.subject).into_iter().cloned()).collect(),
+            None => Vec::new(),
+        };
         tm.insert("symbolic_runtime_ms", ms(t3));
         tm.insert("total_ms", ms(t0));
         let mut ppe_out = BTreeMap::new();
@@ -632,6 +719,10 @@ impl CameraPipeline {
             tiles_classified: idx.len(),
             timing: tm,
             guard,
+            phone: st.phone_p.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+            phone_hands,
+            scored,
+            scored_issues,
         })
     }
 }

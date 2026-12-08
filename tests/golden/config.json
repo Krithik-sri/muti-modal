@@ -399,6 +399,72 @@
    "fol": "fof(fall, axiom, ! [T, W, Z] : ( ( fall_pose(W) & walkway(Z) & ! [S] : (within(S, T, 2) => in(W, Z, S)) ) => alert(person_down, high, W, T) ))."
   },
   {
+   "id": "PHONE_RA",
+   "lsr": {
+    "id": 8,
+    "name": "Work Authorisation"
+   },
+   "text": "If a worker is in a restricted-area and holds a phone for at least 3 seconds then VisionGuard raises a medium work-authorisation-alert for the worker.",
+   "alert": {
+    "severity": "medium",
+    "subject": "W",
+    "type": "work-authorisation-alert"
+   },
+   "entities": [
+    {
+     "var": "W",
+     "kind": "class",
+     "noun": "worker",
+     "detector": "person",
+     "human": true,
+     "scope": "outer",
+     "min_count": null
+    },
+    {
+     "var": "Z",
+     "kind": "zone",
+     "noun": "restricted-area",
+     "scope": "outer",
+     "min_count": null
+    },
+    {
+     "var": "P",
+     "kind": "class",
+     "noun": "phone",
+     "detector": "phone",
+     "human": false,
+     "scope": "inner",
+     "min_count": null
+    }
+   ],
+   "conditions": [
+    {
+     "type": "spatial",
+     "relation": "in",
+     "detector": "inside_polygon",
+     "subject": "W",
+     "object": "Z",
+     "negated": false,
+     "min_seconds": null
+    },
+    {
+     "type": "association",
+     "relation": "hold",
+     "detector": "hold_association",
+     "subject": "W",
+     "object": "P",
+     "negated": false,
+     "min_seconds": 3.0
+    }
+   ],
+   "readback": [
+    "VisionGuard raises a medium Work Authorisation alert (IOGP Life-Saving Rule 8) about the worker when:",
+    "the worker is in the restricted-area",
+    "the worker is seen holding a phone for at least 3 seconds"
+   ],
+   "fol": "fof(phone_ra, axiom, ! [T, W, Z] : ( ( person(W) & restricted_area(Z) & in(W, Z, T) & ! [S] : (within(S, T, 3) => ? [P] : (phone(P) & hold(W, P, S))) ) => alert(work_authorisation, medium, W, T) ))."
+  },
+  {
    "id": "FIRE_DECK",
    "lsr": {
     "id": 5,

@@ -1,0 +1,23 @@
+{
+ "schema": "vg360-scored/v1",
+ "questions": [
+  {
+   "id": "phone",
+   "relation": "hold",
+   "class": "phone",
+   "present": "phone_in_hand",
+   "absent": "no_phone",
+   "abstain": [],
+   "min_confidence_bp": 5000,
+   "hold_seconds": 1.5,
+   "on_abstain": "suppress",
+   "default_tau_bp": 5000
+  }
+ ],
+ "bindings": [
+  {
+   "rule": "PHONE_RA",
+   "question": "phone"
+  }
+ ]
+}
