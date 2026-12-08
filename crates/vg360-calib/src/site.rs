@@ -40,6 +40,7 @@ pub struct SiteOut {
     pub cameras: BTreeMap<String, CameraOut>,
     pub site: Value,
     pub report: Value,
+    pub unlinked: Vec<crate::calibrate::Unlinked>,
 }
 
 pub fn tag_meta(ga: &Value) -> Result<BTreeMap<u32, TagMeta>, String> {
@@ -86,6 +87,10 @@ pub fn calibrate_site(ga: &Value, frames: &BTreeMap<String, Frames>, o: &Options
     let res: SiteResult = calibrate_with_tags(frames, &meta, o.holdout_frac, &o.gate)?;
     let model_du = Model::from_ga(ga, 1.0)?;
     let (use_ga, ga_skipped) = ga_usable(&model_du, &res);
+    let ga_skipped = ga_skipped.map(|w| match res.unlinked.as_slice() {
+        [] => w,
+        u => format!("{w} (unlinked: {})", u.iter().map(|x| x.camera.as_str()).collect::<Vec<_>>().join(", ")),
+    });
     if let Some(why) = &ga_skipped {
         eprintln!("warning: {why}");
     }
@@ -208,7 +213,7 @@ pub fn calibrate_site(ga: &Value, frames: &BTreeMap<String, Frames>, o: &Options
                    "normal": [round(n[0], 3), round(n[1], 3), round(n[2], 3)]})
         })
         .collect::<Vec<_>>());
-    Ok(SiteOut { model, cameras: out, site, report })
+    Ok(SiteOut { model, cameras: out, site, report, unlinked: res.unlinked })
 }
 
 /// Whether the GA drawing can be aligned: it needs an outline and ≥ 2 *calibrated* cameras with mast
