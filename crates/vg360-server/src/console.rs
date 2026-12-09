@@ -26,6 +26,54 @@ fn guard_tone(status: &str) -> &'static str {
     }
 }
 
+fn health_tone(h: crate::health::Health) -> &'static str {
+    match h {
+        crate::health::Health::Ok => "ok",
+        crate::health::Health::AutoCorrecting => "warn",
+        crate::health::Health::NeedsAssistance => "bad",
+    }
+}
+
+/// The calibration-health pill: `LABEL` or `LABEL · REASON`; `health.js` / `live.js` update it by `data-health-pill`.
+fn health_pill(s: &crate::health::Status) -> String {
+    let reason = s.reason.map(|r| format!(" · {}", r.label())).unwrap_or_default();
+    format!(r#"<span class="pill {}" data-health-pill>{}{}</span>"#, health_tone(s.health), s.health.label(), reason)
+}
+
+/// Per-camera health markup: the pill, and for NEEDS_ASSISTANCE the detail and the next step. The wrapper carries
+/// `data-health-cam` (and `data-health-notes`, so the script may add or remove the note).
+fn health_block(cam: &str, s: &crate::health::Status) -> String {
+    let note = if s.health == crate::health::Health::NeedsAssistance {
+        format!(r#"<div class="note" data-health-note>{} Next step: {}</div>"#, esc(&s.detail), esc(&s.next_step))
+    } else {
+        String::new()
+    };
+    format!(r#"<div class="healthbox" data-health-cam="{}" data-health-notes>{}{}</div>"#, esc(cam), health_pill(s), note)
+}
+
+/// Compact per-camera pill for card lists (no note).
+fn health_chip(cam: &str, s: Option<&crate::health::Status>) -> String {
+    match s {
+        Some(s) => format!(r#"<span data-health-cam="{}">{}</span>"#, esc(cam), health_pill(s)),
+        None => String::new(),
+    }
+}
+
+/// The overview banner: hidden when no camera needs manual assistance.
+fn health_banner(map: &std::collections::BTreeMap<String, crate::health::Status>) -> String {
+    let names: Vec<&str> =
+        map.iter().filter(|(_, s)| s.health == crate::health::Health::NeedsAssistance).map(|(n, _)| n.as_str()).collect();
+    let n = names.len();
+    let hidden = if n == 0 { " hidden" } else { "" };
+    let text =
+        if n == 1 { "1 camera needs manual assistance".to_string() } else { format!("{n} cameras need manual assistance") };
+    format!(
+        r#"<a class="banner bad" href="/calibration" data-health-banner{hidden}><strong data-health-count>{}</strong> <span data-health-names>{}</span> <span class="go">Open calibration →</span></a>"#,
+        text,
+        esc(&names.join(", "))
+    )
+}
+
 fn shell(app: &App, who: &Identity, active: &str, body: &str) -> String {
     let live = app.live.is_running();
     let alarms = app
@@ -108,7 +156,9 @@ pub fn overview(app: &App, who: &Identity) -> String {
     let alerts = snap["alerts"].as_array().cloned().unwrap_or_default();
     let alarms: Vec<&Value> = cams.iter().filter(|c| c["latest"]["status"].as_str().is_some_and(|s| s != "Ok")).collect();
     let paused = cams.iter().filter(|c| c["latest"]["mode"] == "Paused").count();
+    let hmap = crate::lk(&app.health).clone();
     let mut b = String::new();
+    b.push_str(&health_banner(&hmap));
     if !cams.is_empty() {
         let _ = write!(
             b,
@@ -168,9 +218,10 @@ pub fn overview(app: &App, who: &Identity) -> String {
             b,
             r#"<a class="card cam{alarm}" href="/live"><div class="thumb"><img src="/api/live/{eid}/frame.jpg" alt="{eid}" loading="lazy">
 <span class="pill {tone}">{label}</span>{mode}</div>
-<div class="meta"><div><strong>{eid}</strong> {src}</div><div class="sub">{fps:.1} fps · {ms:.0} ms/frame · {n} tracked</div>
+<div class="meta"><div><strong>{eid}</strong> {src} {hchip}</div><div class="sub">{fps:.1} fps · {ms:.0} ms/frame · {n} tracked</div>
 <div class="chips">{rules}</div></div></a>"#,
             alarm = if st != "Ok" { " alarm" } else { "" },
+            hchip = health_chip(id, hmap.get(id)),
             eid = esc(id),
             tone = guard_tone(st),
             label = esc(l["guard_label"].as_str().unwrap_or("NO GUARD")),
@@ -190,6 +241,7 @@ pub fn overview(app: &App, who: &Identity) -> String {
         b.push_str(&alert_li(a));
     }
     b.push_str(r#"</ol><a class="more" href="/rules">All evidence →</a></aside></div>"#);
+    b.push_str(r#"<script src="/health.js" defer></script>"#);
     shell(app, who, "/", &b)
 }
 
@@ -198,6 +250,7 @@ pub fn live(app: &App, who: &Identity) -> String {
     let guard = crate::lk(&app.site).guard;
     let snap = app.live.snapshot();
     let sig = crate::rd(&app.live.signals).clone();
+    let hmap = crate::lk(&app.health).clone();
     let mut b = String::from(r#"<h1>Live analytics <span class="pill" id="live-state">connecting…</span></h1>"#);
     let cams = snap["cameras"].as_array().cloned().unwrap_or_default();
     if cams.is_empty() {
@@ -213,7 +266,11 @@ pub fn live(app: &App, who: &Identity) -> String {
 <img class="lv" alt="{id}" src="/api/live/{id}/frame.jpg" style="aspect-ratio: {w} / {h}">
 <svg class="ov" viewBox="0 0 {w} {h}" preserveAspectRatio="none"></svg><span class="pill livebadge">LIVE</span></div>
 <figcaption class="caption"><strong>{id}</strong> {src} · <span class="stat">starting…</span>
-{reref}</figcaption></figure>"#,
+{reref}{hblock}</figcaption></figure>"#,
+            hblock = hmap
+                .get(c["id"].as_str().unwrap_or(""))
+                .map(|s| health_block(c["id"].as_str().unwrap_or(""), s))
+                .unwrap_or_else(|| { format!(r#"<div class="healthbox" data-health-cam="{id}" data-health-notes></div>"#) }),
             src = esc(c["source"].as_str().unwrap_or("")),
             reref = if op && guard {
                 format!(
@@ -509,7 +566,13 @@ pub fn calibration(app: &App, who: &Identity) -> String {
     if let Some(why) = ga_skipped {
         let _ = write!(b, r#"<div class="banner warn">vg360-calib: {}</div>"#, esc(&why));
     }
+    let hmap = crate::lk(&app.health).clone();
+    b.push_str(&health_banner(&hmap));
     for (name, c) in cal.cams().iter() {
+        let hblock = hmap
+            .get(name.as_str())
+            .map(|s| health_block(name, s))
+            .unwrap_or_else(|| format!(r#"<div class="healthbox" data-health-cam="{}" data-health-notes></div>"#, esc(name)));
         let q = &c.record["calibration"]["quality"];
         let lc = c.p.lifecycle;
         let state = lc.map(|l| l.state.label()).unwrap_or("INVALID");
@@ -613,7 +676,7 @@ pub fn calibration(app: &App, who: &Identity) -> String {
         };
         let _ = write!(
             b,
-            r#"<section class="card"><h3>{name} <small>calibration {id} · {method}</small> <span class="pill {tone}">{label}</span></h3>
+            r#"<section class="card"><h3>{name} <small>calibration {id} · {method}</small> <span class="pill {tone}">{label}</span></h3>{hblock}
 <div class="calgrid"><a href="/api/calibration/files/overlay_{id}.png" target="_blank"><img src="/api/calibration/files/overlay_{id}.png" alt="overlay {id}" loading="lazy"></a>
 <dl><dt>focal</dt><dd>{f} px (vanishing points {vpf} px)</dd><dt>position</dt><dd>{pos} m · yaw {yaw}° · pitch {pitch}°</dd>
 <dt>tags</dt><dd>{nt} in the fit · corner RMS {rms} px</dd><dt>GA lines</dt><dd>{gam} matched · line RMS {grms} px · {refined}</dd>
@@ -621,6 +684,7 @@ pub fn calibration(app: &App, who: &Identity) -> String {
 <dt>review</dt><dd>{rev}</dd><dt>proposed</dt><dd>{pby} {pat}</dd><dt>confirmed</dt><dd>{cby} {cat}</dd><dt>tamper check</dt><dd>{last}</dd></dl></div>
 <p class="note">Red: lines detected in the camera's background; green: the GA drawing projected through this calibration. Confirm only if the green lines lie on the deck's real lines.</p>{buttons}</section>"#,
             name = esc(name),
+            hblock = hblock,
             id = esc(&c.id),
             method = esc(c.record["calibration"]["method"].as_str().unwrap_or("")),
             tone = label.0,
@@ -654,5 +718,50 @@ pub fn calibration(app: &App, who: &Identity) -> String {
             r#"<section class="card embed"><h3>Deck coverage <small>FOV of each camera, blind spots (walkable deck no camera sees a standing person on)</small></h3><img class="plan" src="/api/calibration/files/deck_coverage.svg" alt="deck coverage"></section>"#
         );
     }
+    b.push_str(r#"<script src="/health.js" defer></script>"#);
     shell(app, who, "/calibration", &b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::health::{Health, Reason, Status};
+
+    fn st(health: Health, reason: Option<Reason>, detail: &str) -> Status {
+        Status { health, reason, detail: detail.into(), next_step: "Restore the camera feed".into() }
+    }
+
+    #[test]
+    fn needs_assistance_block_shows_reason_and_next_step() {
+        let s = st(Health::NeedsAssistance, Some(Reason::StreamDown), "no frames");
+        let h = health_block("cam-1", &s);
+        assert!(h.contains(r#"class="pill bad""#), "{h}");
+        assert!(h.contains("STREAM_DOWN") && h.contains("Next step: Restore the camera feed"), "{h}");
+        assert!(h.contains(r#"data-health-cam="cam-1""#));
+    }
+
+    #[test]
+    fn detail_is_escaped() {
+        let h = health_block("c", &st(Health::NeedsAssistance, Some(Reason::Blocked), "<b>x"));
+        assert!(h.contains("&lt;b&gt;x") && !h.contains("<b>x"), "{h}");
+    }
+
+    #[test]
+    fn ok_has_no_note() {
+        let h = health_block("c", &st(Health::Ok, None, ""));
+        assert!(h.contains(r#"class="pill ok""#) && !h.contains("data-health-note>"), "{h}");
+        assert!(health_pill(&st(Health::AutoCorrecting, None, "")).contains("pill warn"));
+    }
+
+    #[test]
+    fn banner_counts_and_hides() {
+        let mut m = std::collections::BTreeMap::new();
+        m.insert("a".to_string(), st(Health::Ok, None, ""));
+        assert!(health_banner(&m).contains(" hidden"));
+        m.insert("b".to_string(), st(Health::NeedsAssistance, Some(Reason::ViewLost), "x"));
+        m.insert("c".to_string(), st(Health::NeedsAssistance, Some(Reason::Blocked), "x"));
+        let h = health_banner(&m);
+        assert!(h.contains("2 cameras need manual assistance") && !h.contains(" hidden"), "{h}");
+        assert!(h.contains("b, c"));
+    }
 }

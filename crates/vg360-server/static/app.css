@@ -191,3 +191,6 @@ form.login button{font:inherit;padding:.55rem;border-radius:6px;border:0;backgro
 .calgrid dt{opacity:.65}
 img.plan{width:100%;background:#f7f7f4;border-radius:8px}
 @media (max-width: 900px){.calgrid{grid-template-columns:1fr}}
+.healthbox { margin-top: 6px; }
+.healthbox:empty { display: none; }
+.banner[hidden] { display: none; }

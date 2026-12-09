@@ -891,6 +891,7 @@ fn router(app: AppRef) -> Router {
         .route("/api/calibration/{cam}/{action}", post(calib_action))
         .route("/app.css", get(|| async { asset("text/css", include_str!("../static/app.css")) }))
         .route("/live.js", get(|| async { asset("text/javascript", include_str!("../static/live.js")) }))
+        .route("/health.js", get(|| async { asset("text/javascript", include_str!("../static/health.js")) }))
         .route("/twin/index.html", get(|| async { asset("text/html; charset=utf-8", include_str!("../static/twin/index.html")) }))
         .route("/api/live", get(|X(a): X<AppRef>| async move { Json(a.live.snapshot()) }))
         .route("/api/live/events", get(live_events))
