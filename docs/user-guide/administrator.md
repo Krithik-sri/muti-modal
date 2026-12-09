@@ -246,12 +246,18 @@ camera's guard reference at the confirmed pose.
   is down. Tokens come from the environment (`VG360_VESDB_WRITE_TOKEN`, `VG360_VESDB_AUDIT_TOKEN`), never
   from the file.
 - Without vesdb, console actions are written to the server log as `audit: <user> <action> -> <status>`.
+- **`<state_dir>/evidence/events.jsonl`** is written whether or not vesdb is configured. It holds every camera
+  event (for example `camera-offline`, `calibration-changed`, `calibration-health-changed`,
+  `manual-assistance-required`) and every incident, one JSON object per line:
+  `{"t_unix": 1765280400.12, "camera": "RIG7-CAM03", "type": "calibration-health-changed", "data": {...}}`.
+  `t_unix` is seconds since the Unix epoch. The file is append-only: the server never truncates or rotates it,
+  so rotate it externally (for example with `logrotate`) if it grows too large.
 
 ## The state folder
 
 ```
 state/
-  evidence/       alert snapshots (JPEG)
+  evidence/       alert snapshots (JPEG) and events.jsonl (every camera event and incident, one JSON line each)
   reference/      camera-guard reference pictures
   tls/            self-signed certificate and key
   twin.json       the Rig Twin applied in the console

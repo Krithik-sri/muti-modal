@@ -18,6 +18,7 @@ engineer must confirm it before it is trusted, and it becomes invalid when the c
 - [Zones and the plan frame](#zones-and-the-plan-frame)
 - [The calibration guard](#the-calibration-guard)
   - [Lens health](#lens-health)
+- [Calibration health](#calibration-health)
 - [What is and is not ported](#what-is-and-is-not-ported)
 
 ## What you need
@@ -407,6 +408,56 @@ site footage: check them against your cameras' night and rain behaviour before r
 > INVALID does not depend on the classifier: the metric test runs on every check with a homography and
 > overrides any class. VIEW_LOST, the other path to INVALID, does come from the classifier (or from a
 > SHIFTED class with no homography).
+
+## Calibration health
+
+Each camera has one health verdict, shown as a pill on the Overview, Calibration and Live pages. It combines
+the stream, the camera guard and the calibration, so it answers one question: can this camera be trusted
+right now, and if not, what should be done?
+
+| state | meaning |
+|---|---|
+| `OK` | the camera is calibrated, confirmed and in position |
+| `AUTO_CORRECTING` | the system is correcting on its own (waiting for the first frame, capturing the guard reference, a small move being compensated, realigning, or analytics paused while the guard re-checks the view). No action needed |
+| `NEEDS_ASSISTANCE` | a person must act. The pill shows the reason, and the console shows the detail and the next step |
+
+The rules are checked in the order below, and the first match wins. A camera that is not calibrated is judged
+on its stream and guard alone.
+
+| # | reason | triggered when | next step |
+|---|---|---|---|
+| 1 | `STREAM_DOWN` | the stream has an error, or no frame for 10 s | check the camera's power, network and RTSP address |
+| 2 | `BLOCKED` | the lens is blocked or covered (guard Blocked, or an OCCLUDED alarm) | remove what covers the lens, or clean it |
+| 3 | `VIEW_LOST` | the camera no longer sees the calibrated view (guard ViewLost, or a VIEW_LOST alarm) | check the camera still points at the deck; if it was moved on purpose, recalibrate |
+| 4 | `MOVED_TOO_FAR` | the calibration is INVALID because the camera moved (while confirmed, or with a SHIFTED alarm), or the camera moved beyond automatic correction and is paused | re-run `vg360-calib`, then propose and confirm the new calibration |
+| 5 | `NEEDS_REVIEW` | the calibration report needs an engineer's review | review the calibration report; fix the capture and re-run `vg360-calib` |
+| 6 | `NOT_CONFIRMED` | the calibration is proposed but not yet confirmed, was invalidated since its last confirmation, or was never confirmed | an engineer proposes and a second engineer confirms on the Calibration page |
+| 7 | `NOT_WATCHED` | tamper monitoring is off (no tamper reference) | provide the tamper reference image and reload |
+| 8 | `DEGRADED` | the calibration quality is degraded (blur or occlusion) | check the view, then re-propose and confirm |
+
+`AUTO_CORRECTING` carries no reason and no next step (`none: correcting automatically`). `OK` is shown only
+when the analytics run as calibrated.
+
+A calibration that is INVALID always outranks the engine's automatic compensation. A small knock that the
+camera guard compensates (`AUTO_CORRECTING`) still shows `MOVED_TOO_FAR` when the calibration is INVALID.
+
+The verdict is recalculated on every frame and at least every 0.5 s, so a change shows up without a page reload.
+The console polls it every 5 s.
+
+A camera that has never been confirmed shows `NOT_CONFIRMED`. Its calibration is INVALID by default, so the
+state is not a fault of the camera, only the missing confirmation.
+
+Each change is written to the evidence log (`<state>/evidence/events.jsonl`, see the
+[Administrator guide](administrator.md#evidence-and-audit)):
+
+- `calibration-health-changed`: written when the state or the reason changes (not when only the detail text
+  changes). Fields: `from` and `from_reason` (the previous state and reason, or null), `to` and `reason`
+  (the new ones), `detail` and `next_step`.
+- `manual-assistance-required`: written when a camera enters `NEEDS_ASSISTANCE`, or its reason changes while it
+  stays there. Fields: `reason`, `detail` and `next_step`.
+
+The calibration lifecycle itself is unchanged. Health only reports it. Only an engineer's confirmation clears
+an INVALID calibration.
 
 ## What is and is not ported
 
