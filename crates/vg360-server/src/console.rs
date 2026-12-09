@@ -49,7 +49,7 @@ fn shell(app: &App, who: &Identity, active: &str, body: &str) -> String {
         let on = if href == active { " on" } else { "" };
         let _ = write!(n, r#"<a href="{href}" class="nav{on}">{label}</a>"#);
     }
-    let site = esc(&app.site.lock().unwrap().name);
+    let site = esc(&crate::lk(&app.site).name);
     let roles = who.roles.iter().map(|r| format!("{r:?}").to_lowercase()).collect::<Vec<_>>().join(", ");
     let user = if app.security.auth.enabled() {
         format!(
@@ -126,7 +126,7 @@ pub fn overview(app: &App, who: &Identity) -> String {
 <div class="kpi"><b>{}</b><span>alerts since start</span><em>snapshots + SHA-256</em></div>
 <div class="kpi"><b>{}/{}</b><span>IOGP rules armed</span><em>gate: {} · evidence: {}</em></div></section>"#,
         cams.len(),
-        app.site.lock().unwrap().cameras.iter().filter(|c| c.calibrated).count(),
+        crate::lk(&app.site).cameras.iter().filter(|c| c.calibrated).count(),
         if alarms.is_empty() { "" } else { " bad" },
         alarms.len(),
         paused,
@@ -195,9 +195,9 @@ pub fn overview(app: &App, who: &Identity) -> String {
 
 pub fn live(app: &App, who: &Identity) -> String {
     let op = who.can(Role::Operator);
-    let guard = app.site.lock().unwrap().guard;
+    let guard = crate::lk(&app.site).guard;
     let snap = app.live.snapshot();
-    let sig = app.live.signals.read().unwrap().clone();
+    let sig = crate::rd(&app.live.signals).clone();
     let mut b = String::from(r#"<h1>Live analytics <span class="pill" id="live-state">connecting…</span></h1>"#);
     let cams = snap["cameras"].as_array().cloned().unwrap_or_default();
     if cams.is_empty() {
@@ -240,7 +240,7 @@ pub fn live(app: &App, who: &Identity) -> String {
 }
 
 pub fn rules(app: &App, who: &Identity) -> String {
-    let rules = app.engine.lock().unwrap().rules_table();
+    let rules = crate::lk(&app.engine).rules_table();
     let g = &app.gate;
     let mut b = format!(
         r#"<h1>Rules &amp; evidence</h1><section class="card"><h3>IOGP rules <small>gate: {mode} · rules from iogp-editor (config SHA-256 <code>{sha}</code>) · MCC {val}</small></h3>
@@ -318,7 +318,7 @@ pub fn rules(app: &App, who: &Identity) -> String {
         esc(&ev.dir.display().to_string()),
         if ev.vesdb.is_some() { " and in the vesdb incident (hazard-detected + alert-raised)" } else { "" }
     );
-    for e in ev.log.lock().unwrap().iter().rev().take(100) {
+    for e in crate::lk(&ev.log).iter().rev().take(100) {
         let proof: Vec<String> =
             e["alert"]["proof"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).map(esc).collect();
         let id = e["incident"].as_str().unwrap_or("");
@@ -339,7 +339,7 @@ pub fn rules(app: &App, who: &Identity) -> String {
 }
 
 pub fn twin(app: &App, who: &Identity) -> String {
-    let s = app.site.lock().unwrap();
+    let s = crate::lk(&app.site);
     let applied = s.twin_applied_at.clone().unwrap_or_else(|| "no twin applied yet".into());
     let b = format!(
         r#"<h1>Site twin <small>{}</small></h1><p class="note">Cameras with <code>twin_camera</code> in site.toml take their deck model and the zones they watch from the applied twin: <code>in</code> and <code>near</code> are then measured on the deck (mm), with exact jitter certificates. Twin zone rules map to zone nouns: {}.</p>
@@ -352,7 +352,7 @@ pub fn twin(app: &App, who: &Identity) -> String {
 }
 
 pub fn settings(app: &App, who: &Identity) -> String {
-    let s = app.site.lock().unwrap();
+    let s = crate::lk(&app.site);
     let mut b = String::from(
         r#"<h1>Settings</h1><section class="card"><h3>Cameras <small>stream addresses without credentials</small></h3><table><tr><th>camera</th><th>source</th><th>grounding</th><th>zones</th><th>guard</th></tr>"#,
     );
@@ -372,7 +372,7 @@ pub fn settings(app: &App, who: &Identity) -> String {
         );
     }
     if s.cameras.is_empty() {
-        for id in app.live.cams.read().unwrap().keys() {
+        for id in crate::rd(&app.live.cams).keys() {
             let _ = write!(
                 b,
                 "<tr><td><strong>{}</strong></td><td>frames pushed to <code>/v1/chat/completions</code></td><td>image, bundle px/m</td><td>bundle</td><td>off</td></tr>",

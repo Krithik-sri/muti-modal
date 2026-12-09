@@ -139,10 +139,22 @@ pub(crate) fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
+/// The longest side of a picture posted over the API. The camera pipeline's work and memory grow with the
+/// frame (detector crops, fire/smoke tiles, PPE crops); site cameras are decoded at `[decode]` size, and
+/// API clients send frames of that order (1920x1080 at most).
+const MAX_API_SIDE: u32 = 1920;
+
 fn decode_image(url: &str) -> Result<Rgb, String> {
     let b64 = url.split_once(',').map(|x| x.1).unwrap_or(url);
     let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|e| format!("image_url: {e}"))?;
-    let img = image::load_from_memory(&bytes).map_err(|e| format!("image: {e}"))?.to_rgb8();
+    let reader =
+        || image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().map_err(|e| format!("image: {e}"));
+    // checked from the header, before decoding
+    let (w, h) = reader()?.into_dimensions().map_err(|e| format!("image: {e}"))?;
+    if w.max(h) > MAX_API_SIDE {
+        return Err(format!("image is {w}x{h}: the longest side may be at most {MAX_API_SIDE} px; scale it down first"));
+    }
+    let img = reader()?.decode().map_err(|e| format!("image: {e}"))?.to_rgb8();
     Ok(Rgb { w: img.width() as usize, h: img.height() as usize, data: img.into_raw() })
 }
 
@@ -193,6 +205,13 @@ impl Engine {
                 (r.id.clone(), format!("{} {}", r.alert.lsr, r.alert.rule), r.alert.noun.clone(), pol, r.text.clone())
             })
             .collect()
+    }
+
+    /// Forget a camera's pipeline state (tracks, PPE cache, tiles, rule runtime); its guard reference is kept.
+    pub(crate) fn reset_camera(&mut self, camera: &str) {
+        self.camera.reset(camera);
+        self.frame.reset(camera);
+        self.runtimes.remove(camera);
     }
 
     pub(crate) fn set_signals(&mut self, names: Vec<String>) {
@@ -269,7 +288,12 @@ pub(crate) enum FrameSource {
 /// own stream. A client posting frames under a site camera's name (with any `t`) must not be able to hold
 /// off or fake its tamper checks; the monitor's clock is the server's in any case.
 pub(crate) fn feeds_tamper_monitor(app: &App, camera: &str, source: FrameSource) -> bool {
-    source == FrameSource::Stream || !lk(&app.site).cameras.iter().any(|c| c.name == camera)
+    source == FrameSource::Stream || !is_site_camera(app, camera)
+}
+
+/// A camera configured in site.toml (read by this server, not pushed over the API).
+pub(crate) fn is_site_camera(app: &App, camera: &str) -> bool {
+    lk(&app.site).cameras.iter().any(|c| c.name == camera)
 }
 
 /// Poison-tolerant lock.
@@ -277,9 +301,44 @@ pub(crate) fn lk<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     calib::lk(m)
 }
 
+/// Poison-tolerant read lock.
+pub(crate) fn rd<T>(l: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Poison-tolerant write lock.
+pub(crate) fn wr<T>(l: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Run the engine on one frame. A panic inside it (a model or pipeline bug on some input) becomes an error for
+/// this frame only, and the camera's pipeline state is dropped, since it may have been left half-updated. The
+/// engine lock is poison-tolerant, so the other cameras and the API carry on.
+fn analyse_guarded(app: &App, rgb: &Rgb, camera: &str, t: f64) -> Result<(Value, Rgb), String> {
+    match catch_panic(|| lk(&app.engine).analyse(rgb, camera, t)) {
+        Ok(r) => r,
+        Err(msg) => {
+            lk(&app.engine).reset_camera(camera);
+            eprintln!("{camera}: the engine panicked on a frame ({msg}); camera state reset");
+            app.evidence.camera_event(camera, "engine-panic", json!({"t": now(), "message": msg}));
+            Err(format!("internal error analysing this frame ({msg}); the camera's tracking state was reset"))
+        }
+    }
+}
+
+/// Run `f`, turning a panic into its message.
+pub(crate) fn catch_panic<R>(f: impl FnOnce() -> R) -> Result<R, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| {
+        p.downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "panic".into())
+    })
+}
+
 /// Analyse one picture and feed the console: live frame, alerts with snapshots and evidence, guard changes.
 pub(crate) fn process(app: &App, rgb: &Rgb, camera: &str, t: f64, source: FrameSource) -> Result<Value, String> {
-    let (v, frame) = app.engine.lock().unwrap().analyse(rgb, camera, t)?;
+    let (v, frame) = analyse_guarded(app, rgb, camera, t)?;
     if let Some(cal) = app.calib.as_ref().filter(|_| feeds_tamper_monitor(app, camera, source)) {
         // the tamper monitor runs on server time, never the frame's `t`
         if let Some((chk, Some((from, to)))) = cal.observe(camera, rgb) {
@@ -299,7 +358,7 @@ pub(crate) fn process(app: &App, rgb: &Rgb, camera: &str, t: f64, source: FrameS
     let guard = &v["guard"];
     if !guard.is_null() {
         let now = (guard["label"].to_string(), guard["mode"].to_string());
-        let mut last = app.guard_seen.lock().unwrap();
+        let mut last = crate::lk(&app.guard_seen);
         if last.get(camera) != Some(&now) {
             last.insert(camera.to_string(), now);
             app.evidence.camera_event(camera, "camera-guard-changed",
@@ -345,10 +404,18 @@ async fn chat(axum::Extension(app): axum::Extension<AppRef>, Json(body): Json<Va
         Err(m) => return err(StatusCode::BAD_REQUEST, m),
     };
     let camera = body["camera"].as_str().unwrap_or("CAM-SYN").to_string();
+    if is_site_camera(&app, &camera) {
+        // the server reads this camera itself: posted frames would share its tracker, guard and rule timers
+        // (a frame of another size resets them, holding off its alarms) and show on its live view
+        return err(
+            StatusCode::CONFLICT,
+            format!("camera {camera:?} is a site camera read by this server; post frames under another name"),
+        );
+    }
     let t = body["t"].as_f64().unwrap_or_else(now);
     let model = body["model"].as_str().map(str::to_string);
     let out = tokio::task::spawn_blocking(move || {
-        let id = app.engine.lock().unwrap().model_id.clone();
+        let id = crate::lk(&app.engine).model_id.clone();
         process(&app, &rgb, &camera, t, FrameSource::Api).map(|v| (v, id))
     })
     .await;
@@ -368,13 +435,13 @@ async fn chat(axum::Extension(app): axum::Extension<AppRef>, Json(body): Json<Va
 }
 
 async fn models(axum::Extension(app): axum::Extension<AppRef>) -> Json<Value> {
-    let id = app.engine.lock().unwrap().model_id.clone();
+    let id = crate::lk(&app.engine).model_id.clone();
     Json(json!({"object": "list", "data": [{"id": id, "object": "model", "owned_by": "innoura"}]}))
 }
 
 async fn cameras(axum::Extension(app): axum::Extension<AppRef>) -> Json<Value> {
     Json(
-        json!({"object": "list", "data": app.status.lock().unwrap().iter().map(|(k, v)| json!({"camera": k, "status": v})).collect::<Vec<_>>()}),
+        json!({"object": "list", "data": crate::lk(&app.status).iter().map(|(k, v)| json!({"camera": k, "status": v})).collect::<Vec<_>>()}),
     )
 }
 
@@ -401,7 +468,7 @@ async fn live_jpeg(
     axum::Extension(app): axum::Extension<AppRef>,
     axum::extract::Path(cam): axum::extract::Path<String>,
 ) -> Response {
-    let j = app.live.cams.read().unwrap().get(&cam).and_then(|c| c.jpeg.clone());
+    let j = crate::rd(&app.live.cams).get(&cam).and_then(|c| c.jpeg.clone());
     match j {
         Some(j) => {
             ([(axum::http::header::CONTENT_TYPE, "image/jpeg"), (axum::http::header::CACHE_CONTROL, "no-store")], (*j).clone())
@@ -422,7 +489,7 @@ async fn evidence_jpeg(
 }
 
 async fn signals(axum::Extension(app): axum::Extension<AppRef>, Json(s): Json<Signals>) -> Json<Value> {
-    app.engine.lock().unwrap().set_signals(s.names());
+    crate::lk(&app.engine).set_signals(s.names());
     app.live.set_signals(s.clone());
     Json(json!({"ok": true, "signals": s}))
 }
@@ -431,7 +498,7 @@ async fn reference(
     axum::Extension(app): axum::Extension<AppRef>,
     axum::extract::Path(cam): axum::extract::Path<String>,
 ) -> Response {
-    let ok = app.engine.lock().unwrap().camera.reset_reference(&cam);
+    let ok = crate::lk(&app.engine).camera.reset_reference(&cam);
     if ok {
         app.evidence.camera_event(&cam, "reference-reset", json!({"t": now()}));
         axum::response::Redirect::to("/live").into_response()
@@ -441,7 +508,7 @@ async fn reference(
 }
 
 async fn twin_get(axum::Extension(app): axum::Extension<AppRef>) -> Json<Value> {
-    let s = app.site.lock().unwrap();
+    let s = crate::lk(&app.site);
     Json(
         json!({"twin": s.twin, "applied_at": s.twin_applied_at, "source": s.twin_path.as_ref().map(|p| p.display().to_string())}),
     )
@@ -469,6 +536,16 @@ fn twin_reply(r: Result<Value, (StatusCode, String)>) -> Response {
 
 /// Apply a Rig Twin: deck models and deck zones for every camera linked to a twin camera. Errors carry
 /// their HTTP status: 400 for the twin itself (strict parse, missing or fisheye cameras, bad zones).
+/// Write `text` to `p` through a temporary file renamed over it, so a crash never leaves half a file (the
+/// saved twin is loaded at start, and a torn one would stop the server from starting).
+pub(crate) fn write_atomic(p: &std::path::Path, text: &str) -> Result<(), String> {
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    let tmp = p.with_extension("tmp");
+    std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, p)).map_err(|e| format!("{}: {e}", p.display()))
+}
+
 pub(crate) fn apply_twin(app: &App, v: Value, save: bool) -> Result<Value, (StatusCode, String)> {
     let (links, nouns) = {
         let s = lk(&app.site);
@@ -483,8 +560,17 @@ pub(crate) fn apply_twin(app: &App, v: Value, save: bool) -> Result<Value, (Stat
             }
         }
     }
+    // saved before anything changes: a twin that cannot be saved is not applied (the engine and the console
+    // never disagree with the file the next start loads)
+    if save {
+        let path = lk(&app.site).twin_path.clone();
+        if let Some(p) = path {
+            write_atomic(&p, &serde_json::to_string_pretty(&v).unwrap_or_default())
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        }
+    }
     {
-        let mut e = app.engine.lock().unwrap();
+        let mut e = crate::lk(&app.engine);
         for (name, site) in &a.sites {
             e.camera.set_site(name, site.clone());
         }
@@ -497,15 +583,6 @@ pub(crate) fn apply_twin(app: &App, v: Value, save: bool) -> Result<Value, (Stat
         if let Some((_, site)) = a.sites.iter().find(|(n, _)| n == &c.name) {
             c.calibrated = true;
             c.zones = site.zones.len();
-        }
-    }
-    if save {
-        if let Some(p) = &s.twin_path {
-            if let Some(d) = p.parent() {
-                let _ = std::fs::create_dir_all(d);
-            }
-            std::fs::write(p, serde_json::to_string_pretty(&v).unwrap_or_default())
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{}: {e}", p.display())))?;
         }
     }
     s.twin = Some(v);
@@ -956,6 +1033,54 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A panic while a lock is held (an engine bug on some frame) must not take every later request down.
+    #[test]
+    fn locks_survive_a_panic_and_panics_become_errors() {
+        let m = Mutex::new(1);
+        let l = std::sync::RwLock::new(1);
+        let e = catch_panic(|| {
+            let _g = m.lock().unwrap();
+            let _w = l.write().unwrap();
+            panic!("model blew up on frame 7");
+        })
+        .unwrap_err();
+        assert_eq!(e, "model blew up on frame 7");
+        assert!(m.is_poisoned() && l.is_poisoned());
+        *lk(&m) += 1;
+        *wr(&l) += 1;
+        assert_eq!((*lk(&m), *rd(&l)), (2, 2), "poisoned locks still usable");
+        let e = catch_panic(|| panic!("{} tracks", 3)).unwrap_err();
+        assert_eq!(e, "3 tracks", "formatted panic messages too");
+        assert_eq!(catch_panic(|| 5), Ok(5));
+    }
+
+    /// Pictures larger than the API allows are refused from their header, before decoding.
+    #[test]
+    fn oversized_api_pictures_are_refused() {
+        let png = |w: u32, h: u32| {
+            let mut b = Vec::new();
+            image::RgbImage::new(w, h).write_to(&mut std::io::Cursor::new(&mut b), image::ImageFormat::Png).unwrap();
+            format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&b))
+        };
+        let ok = decode_image(&png(1920, 1080)).unwrap();
+        assert_eq!((ok.w, ok.h, ok.data.len()), (1920, 1080, 1920 * 1080 * 3));
+        let e = decode_image(&png(1921, 100)).err().unwrap();
+        assert!(e.contains("1921x100") && e.contains("at most 1920"), "{e}");
+        assert!(decode_image(&png(100, 2000)).is_err());
+    }
+
+    /// The saved twin is replaced whole, never left torn, and no temporary file stays behind.
+    #[test]
+    fn twin_files_are_written_atomically() {
+        let dir = std::env::temp_dir().join(format!("vg360-atomic-{}", std::process::id()));
+        let p = dir.join("sub").join("twin.json");
+        write_atomic(&p, "{\"v\": 1}").unwrap();
+        write_atomic(&p, "{\"v\": 2}").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"v\": 2}");
+        assert!(!p.with_extension("tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// `POST /api/twin` with a twin the strict parser refuses: 400 `{ok: false, error}`, not 200 or 500.
     #[tokio::test]

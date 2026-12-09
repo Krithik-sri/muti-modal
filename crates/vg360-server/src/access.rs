@@ -180,7 +180,7 @@ pub async fn login_get(Extension(app): Extension<AppRef>, Query(q): Query<NextQ>
     if !app.security.auth.enabled() {
         return Redirect::to("/").into_response();
     }
-    let site = app.site.lock().unwrap().name.clone();
+    let site = crate::lk(&app.site).name.clone();
     login_page(&safe_next(q.next.as_deref()), None, &site)
 }
 
@@ -198,7 +198,7 @@ pub async fn login_post(
     Form(f): Form<LoginForm>,
 ) -> Response {
     let next = safe_next(f.next.as_deref());
-    let site = app.site.lock().unwrap().name.clone();
+    let site = crate::lk(&app.site).name.clone();
     if !auth::same_origin(host_of(&headers_in, &uri), hv(&headers_in, header::ORIGIN), hv(&headers_in, header::REFERER)) {
         return api_error(StatusCode::FORBIDDEN, "cross-site login refused");
     }
