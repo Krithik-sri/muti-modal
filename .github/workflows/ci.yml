@@ -22,7 +22,8 @@ jobs:
       - run: cargo test -p vg360-core --locked
   calib-synthetic:
     # the calibration notebook renders its synthetic deck; the Rust calibration must meet the notebook's
-    # success threshold on it, and its bundle adjustment must agree with scipy's on the notebook's observations
+    # success threshold on it, its bundle adjustment must agree with scipy's on the notebook's observations,
+    # and the GA vectoriser must recover the notebook's GA sheet
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -30,10 +31,12 @@ jobs:
         with: { python-version: "3.12" }
       - uses: dtolnay/rust-toolchain@stable
       - run: pip install numpy scipy shapely matplotlib opencv-contrib-python-headless requests torch torchvision --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
-      - run: python tools/calib_synthetic.py /tmp/calib_syn --ba
+      - run: python tools/calib_synthetic.py /tmp/calib_syn --ba --drawing
       # the same deck bent by barrel distortion (k1 -0.25): the plumb-line lens estimate must recover it
       - run: python tools/calib_synthetic.py /tmp/calib_syn_dist --k1 -0.25
       - run: VG360_CALIB_DATA=/tmp/calib_syn VG360_CALIB_DATA_DIST=/tmp/calib_syn_dist cargo test --release -p vg360-calib --locked --test synthetic -- --ignored --nocapture
+      # the GA vectoriser on the notebook's scanned GA sheet, and sheet -> GA JSON -> calibration vs the truth
+      - run: VG360_CALIB_DATA=/tmp/calib_syn cargo test --release -p vg360-calib --locked --test drawing -- --nocapture
   lean:
     # proofs/*.lean with the Lean kernel (no Mathlib)
     runs-on: ubuntu-latest

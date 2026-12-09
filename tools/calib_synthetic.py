@@ -2,8 +2,14 @@
 (`synthetic_inputs()` in notebooks/vg360_rig_calibration.py: a 36 x 24 m drilling deck, 6 cameras with
 known poses, flat and upright AprilTags, people walking through).
 
-    python tools/calib_synthetic.py OUT_DIR [--ba] [--k1 K]  # OUT_DIR/<camera>/frame_*.png, ga_deck.json, truth.json
+    python tools/calib_synthetic.py OUT_DIR [--ba] [--k1 K] [--drawing]  # OUT_DIR/<camera>/frame_*.png, ga_deck.json, truth.json
     VG360_CALIB_DATA=OUT_DIR cargo test -p vg360-calib --test synthetic -- --nocapture
+
+--drawing also renders the deck as a scanned GA sheet (the notebook's `render_ga_drawing`: 1.2 deg skew,
+blur, noise, JPEG) to ga_drawing.png, with ga_drawing_truth.json: the mast marks as clicked on the sheet
+(0.6 m click error, as in the notebook), the world -> sheet pixel affine, the true outline and equipment
+in sheet pixels, and the notebook's own vectorisation of the sheet (OpenCV LSD fallback). The Rust
+vectoriser (`vg360-server ga-vectorise`) is tested against them (`--test drawing`).
 
 --ba also runs the notebook's own `calibrate_with_tags` (OpenCV LSD + ArUco, scipy least_squares) on the
 frames and writes its tag observations, VP priors and bundle-adjustment result to notebook_ba.json, which
@@ -85,3 +91,31 @@ if "--ba" in sys.argv:
     cap["result"] = {c: dict(f=cam["f"], R=np.asarray(cam["R"]).tolist(), C=np.asarray(cam["C"]).tolist()) for c, cam in cal["cams"].items()}
     json.dump(cap, open(os.path.join(OUT, "notebook_ba.json"), "w"))
     print("notebook bundle adjustment ->", os.path.join(OUT, "notebook_ba.json"))
+
+if "--drawing" in sys.argv:
+    img, w2px = ns["render_ga_drawing"](truth["scene"])
+    cv2.imwrite(os.path.join(OUT, "ga_drawing.png"), img)
+    P = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
+    Q = np.asarray(w2px(P), float)
+    A = np.c_[Q[1] - Q[0], Q[2] - Q[0], Q[0]]                     # px = A @ [x, y, 1]
+    sc = truth["scene"]
+    L, W = sc["L"], sc["W"]
+    outline = np.asarray(w2px(np.array([[0, 0], [L, 0], [L, W], [0, W]], float))).tolist()
+    boxes = [dict(name=b[5], height_m=float(b[4]),
+                  px=np.asarray(w2px(np.array([[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]], float))).tolist())
+             for b in sc["boxes"]]
+    mrng = np.random.default_rng(11)
+    mount_px = {cid: np.asarray(w2px(np.asarray(c["C"])[None, :2] + mrng.normal(0, 0.6, (1, 2))))[0].tolist()
+                for cid, c in truth["cams"].items()}
+    sizes = {cid: (1280, 720) for cid in truth["cams"]}
+    try:   # the notebook's own path without LINEAE (OpenCV LSD); it can trip over degenerate holes
+        nb_ga, _ = ns["ga_json_from_drawing"](img, {k: np.asarray(v) for k, v in mount_px.items()}, ga["apriltags"],
+                                              ga["site"], ga["deck"], sizes, det=None)
+    except Exception as e:
+        nb_ga = dict(error=f"{type(e).__name__}: {e}", footprints=[], outline=[])
+    json.dump(dict(px_from_world=A.tolist(), outline_px=outline, boxes_px=boxes, mount_px=mount_px,
+                   image_sizes={k: list(v) for k, v in sizes.items()}, apriltags=J(ga["apriltags"]),
+                   site=ga["site"], deck=ga["deck"], notebook_ga=J(nb_ga)),
+              open(os.path.join(OUT, "ga_drawing_truth.json"), "w"), indent=1)
+    print(f"GA drawing {img.shape[1]}x{img.shape[0]} -> ga_drawing.png; notebook vectoriser: "
+          f"{len(nb_ga['footprints'])} footprints, outline {len(nb_ga['outline'])} corners")

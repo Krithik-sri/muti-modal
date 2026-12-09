@@ -77,6 +77,8 @@ pub struct CalCamera {
     /// bumped whenever the camera is re-loaded from disk: a check started before is dropped
     generation: u64,
     next_check: f64,
+    /// last lens-health status reported (OK | WARN | DEGRADED), for change events
+    pub lens_status: String,
 }
 
 pub struct Calibrations {
@@ -102,6 +104,48 @@ pub struct Calibrations {
     /// the latest calibration run (shown on the Calibration page; kept in `dir/run.json`)
     pub run: Mutex<Option<Run>>,
     capture: Mutex<Option<Capture>>,
+    /// the last Rig Twin ↔ calibration plan-frame check (shown on the Calibration page)
+    pub twin_align: Mutex<Value>,
+}
+
+/// How a Rig Twin's plan relates to the calibration's (GA) plan frame, from the cameras that are both
+/// in the twin (`twin_camera`) and calibrated: a rigid 2-D fit of the twin's mast positions to the
+/// calibrated camera positions. `xf` maps twin plan metres into the GA frame.
+#[derive(Clone, Debug, Serialize)]
+pub struct TwinAlign {
+    pub cameras: Vec<String>,
+    pub rotation_deg: f64,
+    pub shift_m: [f64; 2],
+    /// residual of the mast positions after the fit (max), and before it (identity)
+    pub residual_m: f64,
+    pub residual_identity_m: f64,
+    pub ok: bool,
+    pub note: String,
+    #[serde(skip)]
+    pub xf: [f64; 3],
+}
+
+impl TwinAlign {
+    pub fn apply(&self, p: [f64; 2]) -> [f64; 2] {
+        let (c, s) = (self.xf[0].cos(), self.xf[0].sin());
+        [c * p[0] - s * p[1] + self.xf[1], s * p[0] + c * p[1] + self.xf[2]]
+    }
+}
+
+/// Rigid 2-D fit (rotation + translation, no scale: both plans are in metres) of `a` onto `b`.
+pub fn rigid_2d(a: &[[f64; 2]], b: &[[f64; 2]]) -> [f64; 3] {
+    let n = a.len() as f64;
+    let ca = a.iter().fold([0.0, 0.0], |s, p| [s[0] + p[0] / n, s[1] + p[1] / n]);
+    let cb = b.iter().fold([0.0, 0.0], |s, p| [s[0] + p[0] / n, s[1] + p[1] / n]);
+    let (mut sc, mut ss) = (0.0, 0.0);
+    for (p, q) in a.iter().zip(b) {
+        let (u, v) = ([p[0] - ca[0], p[1] - ca[1]], [q[0] - cb[0], q[1] - cb[1]]);
+        sc += u[0] * v[0] + u[1] * v[1];
+        ss += u[0] * v[1] - u[1] * v[0];
+    }
+    let th = if a.len() >= 2 { ss.atan2(sc) } else { 0.0 };
+    let (c, s) = (th.cos(), th.sin());
+    [th, cb[0] - (c * ca[0] - s * ca[1]), cb[1] - (s * ca[0] + c * ca[1])]
 }
 
 /// `[calibration]` settings of in-app runs.
@@ -430,6 +474,7 @@ impl Calibrations {
                     busy: false,
                     generation: 0,
                     next_check: 0.0,
+                    lens_status: "OK".into(),
                 },
             );
         }
@@ -449,6 +494,7 @@ impl Calibrations {
             uncalibrated: Mutex::new(uncalibrated),
             run: Mutex::new(None),
             capture: Mutex::new(None),
+            twin_align: Mutex::new(Value::Null),
         };
         c.save();
         c.resume_run();
@@ -550,7 +596,11 @@ impl Calibrations {
         let before = lifecycle(&c.p);
         let after = before.step(Ev::Observe(chk.observation));
         c.p.lifecycle = Some(after);
-        let v = json!({"t": now, "check": chk, "state": after.state.label(), "pending": after.pending});
+        let mut v = json!({"t": now, "check": chk, "state": after.state.label(), "pending": after.pending});
+        if let Some(l) = chk.lens.as_ref().filter(|l| l.status != "LEARNING" && l.status != c.lens_status) {
+            v["lens_changed"] = json!({"from": c.lens_status, "to": l.status, "sharpness": l.sharpness, "contrast": l.contrast});
+            c.lens_status = l.status.clone();
+        }
         c.last = Some(v.clone());
         let changed = (after != before).then_some((before, after));
         if after.state == CalState::Invalid && before.state != CalState::Invalid {
@@ -591,6 +641,7 @@ impl Calibrations {
         c.generation += 1;
         c.next_check = 0.0;
         c.last = None;
+        c.lens_status = "OK".into();
         let lc = lifecycle(&c.p).step(Ev::Propose);
         c.p.lifecycle = Some(lc);
         c.p.proposed_by = Some(who.into());
@@ -701,6 +752,114 @@ impl Calibrations {
 }
 
 impl Calibrations {
+    // ------------------------------------------------------------------ zones and the plan frame
+
+    /// Check (and fit) the Rig Twin's plan against the calibration's GA frame. None: no camera is both
+    /// in the twin and calibrated, so there is nothing to compare.
+    pub fn align_twin(&self, twin: &Value, links: &[(String, String)]) -> Option<TwinAlign> {
+        let (mut names, mut a, mut b) = (vec![], vec![], vec![]);
+        {
+            let g = self.cams();
+            for (name, tid) in links {
+                let Some(cam) = g.get(name).map(|c| &c.cam) else { continue };
+                let Some(tc) = twin["cameras"].as_array().into_iter().flatten().find(|c| c["id"].as_str() == Some(tid)) else {
+                    continue;
+                };
+                let (Some(x), Some(y)) = (tc["x"].as_f64(), tc["y"].as_f64()) else { continue };
+                names.push(name.clone());
+                a.push([x, y]);
+                b.push([cam.c[0], cam.c[1]]);
+            }
+        }
+        if names.is_empty() {
+            return None;
+        }
+        let dist = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
+        let ident = a.iter().zip(&b).map(|(p, q)| dist(*p, *q)).fold(0.0, f64::max);
+        // one camera fixes no rotation: then only the identity is checked
+        let xf = if names.len() >= 2 { rigid_2d(&a, &b) } else { [0.0, 0.0, 0.0] };
+        let mut al = TwinAlign {
+            cameras: names.clone(),
+            rotation_deg: (xf[0].to_degrees() * 100.0).round() / 100.0,
+            shift_m: [(xf[1] * 1000.0).round() / 1000.0, (xf[2] * 1000.0).round() / 1000.0],
+            residual_m: 0.0,
+            residual_identity_m: (ident * 1000.0).round() / 1000.0,
+            ok: false,
+            note: String::new(),
+            xf,
+        };
+        al.residual_m = (a.iter().zip(&b).map(|(p, q)| dist(al.apply(*p), *q)).fold(0.0, f64::max) * 1000.0).round() / 1000.0;
+        al.ok = al.residual_m <= self.runs.twin_tol_m;
+        al.note = match (al.ok, names.len()) {
+            (true, 1) => format!(
+                "one calibrated twin camera: the twin's plan is used as it is (mast {} m from the calibration)",
+                al.residual_m
+            ),
+            (true, 2) => format!(
+                "twin zones moved into the GA frame (rotation {}°, shift {:?} m; 2 masts, residual {} m: a third calibrated twin camera would make the check stronger)",
+                al.rotation_deg, al.shift_m, al.residual_m
+            ),
+            (true, _) => format!(
+                "twin zones moved into the GA frame (rotation {}°, shift {:?} m; {} masts agree within {} m)",
+                al.rotation_deg,
+                al.shift_m,
+                names.len(),
+                al.residual_m
+            ),
+            (false, _) => format!(
+                "the Rig Twin's plan does not match the calibration (masts off by up to {} m after the best fit, tolerance {} m): its zones are NOT used on {}; put the zones on the GA drawing (\"zones\"), or fix the twin's camera positions",
+                al.residual_m,
+                self.runs.twin_tol_m,
+                names.join(", ")
+            ),
+        };
+        Some(al)
+    }
+
+    /// Deck zones drawn on the GA drawing for a site camera, in the calibrated plan frame (None: the
+    /// camera is not calibrated or the GA has no zones). `cameras` on a zone limits it to those GA ids.
+    pub fn ga_zones(
+        &self,
+        name: &str,
+        nouns: &BTreeMap<String, String>,
+    ) -> Option<Result<Vec<vg360_engine::vg360_core::geometry::Zone>, String>> {
+        let id = self.cams().get(name)?.id.clone();
+        let site = lk(&self.site);
+        let zones = site["zones"].as_array().filter(|z| !z.is_empty())?;
+        let mut out = vec![];
+        for z in zones {
+            let cams: Vec<&str> = z["cameras"].as_array().into_iter().flatten().filter_map(|c| c.as_str()).collect();
+            if !cams.is_empty() && !cams.contains(&id.as_str()) {
+                continue;
+            }
+            let zid = z["id"].as_str().unwrap_or("GA-zone");
+            let poly: Vec<(i64, i64)> = z["polygon_m"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|p| {
+                    (
+                        (p[0].as_f64().unwrap_or(0.0) * 1000.0).round() as i64,
+                        (p[1].as_f64().unwrap_or(0.0) * 1000.0).round() as i64,
+                    )
+                })
+                .collect();
+            let mut zn: Vec<String> =
+                z["rules"].as_array().into_iter().flatten().filter_map(|r| nouns.get(r.as_str()?).cloned()).collect();
+            if let Some(n) = z["noun"].as_str() {
+                zn.push(n.to_string());
+            }
+            for (k, noun) in zn.iter().enumerate() {
+                let zid2 = if k == 0 { zid.to_string() } else { format!("{zid}-{noun}") };
+                match vg360_engine::vg360_core::deck::deck_zone(&zid2, noun, &poly) {
+                    Ok(dz) => out.push(dz),
+                    Err(e) => return Some(Err(format!("GA zone {zid}: {e}"))),
+                }
+            }
+        }
+        Some(Ok(out))
+    }
+
     // ------------------------------------------------------------------ in-app calibration runs
 
     fn run_file(&self) -> PathBuf {
@@ -832,6 +991,29 @@ impl Calibrations {
     /// The GA drawing: a `vg360.ga-deck/v1` JSON (or, with the vectoriser, a raster sheet).
     pub fn load_ga(&self) -> Result<Value, String> {
         let ga_p = self.runs.ga.as_ref().ok_or("no GA drawing ([calibration] ga)")?;
+        let ext = ga_p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if ["png", "jpg", "jpeg", "tif", "tiff", "bmp"].contains(&ext.as_str()) {
+            // a raster sheet: vectorised here with the mast marks, tags and zones of ga_mounts
+            let mp = self
+                .runs
+                .ga_mounts
+                .as_ref()
+                .ok_or("a raster GA drawing needs [calibration] ga_mounts (mast marks and AprilTags)")?;
+            let inp = vg360_calib::vectorise::SheetInputs::from_json(
+                &serde_json::from_str(&std::fs::read_to_string(mp).map_err(|e| format!("{}: {e}", mp.display()))?)
+                    .map_err(|e| format!("{}: {e}", mp.display()))?,
+            )?;
+            let img = image::open(ga_p).map_err(|e| format!("{}: {e}", ga_p.display()))?.to_luma8();
+            let (w, h) = (img.width() as usize, img.height() as usize);
+            let plan = vg360_calib::vectorise::vectorise(img.as_raw(), w, h, &Default::default())?;
+            let ga = vg360_calib::vectorise::ga_json(&plan, &inp);
+            let _ = std::fs::create_dir_all(&self.dir);
+            let _ =
+                std::fs::write(self.dir.join("ga_deck_vectorised.json"), serde_json::to_string_pretty(&ga).unwrap_or_default());
+            let _ =
+                vg360_calib::vectorise::check_image(img.as_raw(), w, h, &plan, Some(&inp)).save(self.dir.join("ga_check.png"));
+            return Ok(ga);
+        }
         serde_json::from_str(&std::fs::read_to_string(ga_p).map_err(|e| format!("{}: {e}", ga_p.display()))?)
             .map_err(|e| format!("{}: {e}", ga_p.display()))
     }
@@ -956,6 +1138,7 @@ impl Calibrations {
                     c.generation += 1;
                     c.next_check = 0.0;
                     c.last = None;
+                    c.lens_status = "OK".into();
                 }
                 None => {
                     g.insert(
@@ -972,6 +1155,7 @@ impl Calibrations {
                             busy: false,
                             generation: 0,
                             next_check: 0.0,
+                            lens_status: "OK".into(),
                         },
                     );
                     drop(g);
@@ -1133,6 +1317,32 @@ mod tests {
     fn rgb(img: &image::GrayImage) -> Rgb {
         let data = img.pixels().flat_map(|p| [p.0[0]; 3]).collect();
         Rgb { w: img.width() as usize, h: img.height() as usize, data }
+    }
+
+    #[test]
+    fn rigid_2d_recovers_a_plan_rotation_and_shift() {
+        let (th, tx, ty) = (0.3f64, 12.5, -4.0);
+        let a = [[0.0, 0.0], [30.0, 2.0], [14.0, 20.0], [-3.0, 9.0]];
+        let b: Vec<[f64; 2]> =
+            a.iter().map(|p| [th.cos() * p[0] - th.sin() * p[1] + tx, th.sin() * p[0] + th.cos() * p[1] + ty]).collect();
+        let x = rigid_2d(&a, &b);
+        assert!((x[0] - th).abs() < 1e-9 && (x[1] - tx).abs() < 1e-9 && (x[2] - ty).abs() < 1e-9, "{x:?}");
+        let al = TwinAlign {
+            cameras: vec![],
+            rotation_deg: 0.0,
+            shift_m: [0.0; 2],
+            residual_m: 0.0,
+            residual_identity_m: 0.0,
+            ok: true,
+            note: String::new(),
+            xf: x,
+        };
+        for (p, q) in a.iter().zip(&b) {
+            let r = al.apply(*p);
+            assert!((r[0] - q[0]).hypot(r[1] - q[1]) < 1e-9);
+        }
+        // one point: no rotation (only the identity is checked)
+        assert_eq!(rigid_2d(&a[..1], &b[..1])[0], 0.0);
     }
 
     /// In-app runs: before any run a linked camera is "not calibrated" (alerts muted); a run's results

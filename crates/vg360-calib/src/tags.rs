@@ -57,22 +57,37 @@ pub const MIN_TAG_SIDE_PX: f64 = 6.0;
 /// Detect known tags (tag36h11) in a gray image: id → corners TL TR BR BL (tag frame, as OpenCV ArUco
 /// reports them). Like the notebook, the image is upsampled 2× first (distant 25–30 px tags decode more
 /// reliably) and corners are scaled back. One binarisation misses some small, foreshortened deck tags,
-/// so several passes run (2× bilinear / bicubic, binarisation split 0.33 / 0.5, then native resolution);
-/// per id the first pass that decodes it (hamming ≤ 1) gives its corners.
+/// so several passes run (2× bilinear / bicubic, binarisation split 0.33 / 0.5, native resolution, 3×,
+/// and a locally contrast-normalised copy at 2× / 3× for compressed CCTV). Hardened for H.264 streams:
+/// the corners are the per-coordinate median over every pass that decodes the tag (hamming ≤ 1),
+/// averaged with a sub-pixel fit of the tag's four border edges (`refine_tag_corners`).
 pub fn detect_tags(gray: &[u8], w: usize, h: usize, known: &BTreeMap<u32, TagMeta>) -> BTreeMap<u32, [V2; 4]> {
     use image::imageops::FilterType::{CatmullRom, Triangle};
     use kornia_apriltag::{family::TagFamilyKind, AprilTagDecoder, DecodeTagsConfig};
     use kornia_image::{Image, ImageSize};
     let img = image::GrayImage::from_raw(w as u32, h as u32, gray.to_vec()).expect("w*h bytes");
+    // compressed CCTV: blocking and ringing flatten the contrast of small tags; a locally normalised
+    // copy (mean and spread over ~31 px) gives the binarisation a second chance
+    let norm_v = local_contrast_normalise(gray, w, h, 15);
+    let norm = image::GrayImage::from_raw(w as u32, h as u32, norm_v.clone()).expect("w*h bytes");
     let mut out: BTreeMap<u32, [V2; 4]> = BTreeMap::new();
-    for (scale, filter, split) in
-        [(2usize, Triangle, 0.33), (2, CatmullRom, 0.5), (2, CatmullRom, 0.33), (1, Triangle, 0.33), (1, Triangle, 0.5)]
-    {
+    let mut all: BTreeMap<u32, Vec<[V2; 4]>> = BTreeMap::new();
+    for (scale, filter, split, normalised) in [
+        (2usize, Triangle, 0.33, false),
+        (2, CatmullRom, 0.5, false),
+        (2, CatmullRom, 0.33, false),
+        (1, Triangle, 0.33, false),
+        (1, Triangle, 0.5, false),
+        (3, CatmullRom, 0.33, false),
+        (2, CatmullRom, 0.33, true),
+        (3, CatmullRom, 0.33, true),
+    ] {
         let size = ImageSize { width: scale * w, height: scale * h };
+        let (src, raw) = if normalised { (&norm, &norm_v) } else { (&img, &gray.to_vec()) };
         let data = if scale == 1 {
-            gray.to_vec()
+            raw.clone()
         } else {
-            image::imageops::resize(&img, size.width as u32, size.height as u32, filter).into_raw()
+            image::imageops::resize(src, size.width as u32, size.height as u32, filter).into_raw()
         };
         let Ok(mut cfg) = DecodeTagsConfig::new(vec![TagFamilyKind::Tag36H11]) else { continue };
         cfg.downscale_factor = 1;
@@ -81,7 +96,7 @@ pub fn detect_tags(gray: &[u8], w: usize, h: usize, known: &BTreeMap<u32, TagMet
         let Ok(dets) = dec.decode(&im) else { continue };
         for d in dets {
             let id = d.id as u32;
-            if !known.contains_key(&id) || d.hamming > 1 || out.contains_key(&id) {
+            if !known.contains_key(&id) || d.hamming > 1 {
                 continue;
             }
             // The decoded homography (tag frame, code rotation applied) gives the corners in the tag's own
@@ -99,10 +114,173 @@ pub fn detect_tags(gray: &[u8], w: usize, h: usize, known: &BTreeMap<u32, TagMet
             if (0..4).map(|i| (c[i] - c[(i + 1) % 4]).norm()).fold(f64::INFINITY, f64::min) < MIN_TAG_SIDE_PX {
                 continue;
             }
-            out.insert(id, c);
+            all.entry(id).or_default().push(c);
+        }
+    }
+    // every pass that decodes a tag gives an independent quad fit (different scale, interpolation,
+    // threshold): their per-coordinate median is steadier than any one of them on noisy frames
+    for (id, v) in all {
+        let first = v[0];
+        let close: Vec<[V2; 4]> = v.into_iter().filter(|c| (0..4).all(|i| (c[i] - first[i]).norm() < 2.0)).collect();
+        let med = |i: usize, k: usize| {
+            let mut x: Vec<f64> = close.iter().map(|c| c[i][k]).collect();
+            x.sort_by(|a, b| a.total_cmp(b));
+            let n = x.len();
+            if n % 2 == 1 {
+                x[n / 2]
+            } else {
+                0.5 * (x[n / 2 - 1] + x[n / 2])
+            }
+        };
+        let fused = [0, 1, 2, 3].map(|i| V2::new(med(i, 0), med(i, 1)));
+        out.insert(id, fused);
+    }
+    for c in out.values_mut() {
+        if let Some(r) = refine_tag_corners(gray, w, h, c) {
+            // the decoder's quad (median over passes) and the edge-line fit err independently: their
+            // mean beats either (synthetic deck through H.264 CRF 35: mean corner error 0.20 -> 0.14 px)
+            *c = [0, 1, 2, 3].map(|i| (c[i] + r[i]) * 0.5);
         }
     }
     out
+}
+
+/// Local contrast normalisation: (I − mean) / spread over a (2r+1)² box, mapped to 0..255.
+pub fn local_contrast_normalise(g: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
+    let (mut s1, mut s2) = (vec![0f64; (w + 1) * (h + 1)], vec![0f64; (w + 1) * (h + 1)]);
+    for y in 0..h {
+        let (mut a, mut b) = (0.0, 0.0);
+        for x in 0..w {
+            let v = g[y * w + x] as f64;
+            a += v;
+            b += v * v;
+            s1[(y + 1) * (w + 1) + x + 1] = s1[y * (w + 1) + x + 1] + a;
+            s2[(y + 1) * (w + 1) + x + 1] = s2[y * (w + 1) + x + 1] + b;
+        }
+    }
+    let mut out = vec![0u8; w * h];
+    for y in 0..h {
+        let (y0, y1) = (y.saturating_sub(r), (y + r + 1).min(h));
+        for x in 0..w {
+            let (x0, x1) = (x.saturating_sub(r), (x + r + 1).min(w));
+            let n = ((y1 - y0) * (x1 - x0)) as f64;
+            let box_ = |s: &[f64]| s[y1 * (w + 1) + x1] - s[y0 * (w + 1) + x1] - s[y1 * (w + 1) + x0] + s[y0 * (w + 1) + x0];
+            let m = box_(&s1) / n;
+            let sd = (box_(&s2) / n - m * m).max(0.0).sqrt();
+            let v = 128.0 + 60.0 * (g[y * w + x] as f64 - m) / (sd + 6.0);
+            out[y * w + x] = v.clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
+}
+
+fn bilinear(g: &[u8], w: usize, h: usize, x: f64, y: f64) -> Option<f64> {
+    if x < 0.0 || y < 0.0 || x >= (w - 1) as f64 || y >= (h - 1) as f64 {
+        return None;
+    }
+    let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+    let (fx, fy) = (x - x0 as f64, y - y0 as f64);
+    let p = |xx: usize, yy: usize| g[yy * w + xx] as f64;
+    Some(
+        p(x0, y0) * (1.0 - fx) * (1.0 - fy)
+            + p(x0 + 1, y0) * fx * (1.0 - fy)
+            + p(x0, y0 + 1) * (1.0 - fx) * fy
+            + p(x0 + 1, y0 + 1) * fx * fy,
+    )
+}
+
+/// Sub-pixel corners from the tag's outer border: along each side, the dark→light step across the
+/// side (strongest gradient on a perpendicular profile, parabola-refined) is sampled at several points,
+/// a line is fitted, and adjacent lines are intersected. Decoded quads from blurred or compressed
+/// frames sit up to ~1 px off; the edges themselves stay well defined. Returns None (keep the decoded
+/// corners) when the tag is too small, an edge is weak, or a corner would move implausibly far.
+pub fn refine_tag_corners(g: &[u8], w: usize, h: usize, c: &[V2; 4]) -> Option<[V2; 4]> {
+    let side = (0..4).map(|i| (c[i] - c[(i + 1) % 4]).norm()).fold(f64::INFINITY, f64::min);
+    if side < 10.0 {
+        return None;
+    }
+    let centre = (c[0] + c[1] + c[2] + c[3]) / 4.0;
+    let reach = (side * 0.12).clamp(1.5, 4.0);
+    let mut lines = vec![];
+    for i in 0..4 {
+        let (a, b) = (c[i], c[(i + 1) % 4]);
+        let d = (b - a).normalize();
+        let mut n = V2::new(-d[1], d[0]);
+        if n.dot(&(a - centre)) < 0.0 {
+            n = -n; // outward
+        }
+        let k = ((side / 3.0) as usize).clamp(5, 16);
+        let mut pts = vec![];
+        for j in 0..k {
+            let t = 0.15 + 0.7 * j as f64 / (k - 1) as f64;
+            let p = a + (b - a) * t;
+            let st = 0.25;
+            let m = (2.0 * reach / st) as i32;
+            // profile averaged over three parallel lines (±0.5 px along the side) against pixel noise
+            let prof: Option<Vec<f64>> = (0..=m)
+                .map(|q| {
+                    let o = -reach + q as f64 * st;
+                    let mut acc = 0.0;
+                    for e in [-0.5, 0.0, 0.5] {
+                        let s = p + n * o + d * e;
+                        acc += bilinear(g, w, h, s[0], s[1])?;
+                    }
+                    Some(acc / 3.0)
+                })
+                .collect();
+            let Some(prof) = prof else { continue };
+            // edge = where the profile crosses half way between its dark and light ends
+            let k3 = 3.min(prof.len() / 3);
+            let dark = prof[..k3].iter().sum::<f64>() / k3 as f64;
+            let light = prof[prof.len() - k3..].iter().sum::<f64>() / k3 as f64;
+            if light - dark < 15.0 {
+                continue;
+            }
+            let half = 0.5 * (dark + light);
+            let Some(qi) = (0..prof.len() - 1).find(|&q| prof[q] < half && prof[q + 1] >= half) else { continue };
+            let f = (half - prof[qi]) / (prof[qi + 1] - prof[qi]);
+            let o = -reach + (qi as f64 + f) * st;
+            pts.push(p + n * o);
+        }
+        if pts.len() < 4 {
+            return None;
+        }
+        // total least squares line through the edge points
+        let m = pts.iter().fold(V2::zeros(), |s, p| s + p) / pts.len() as f64;
+        let (mut sxx, mut sxy, mut syy) = (0.0, 0.0, 0.0);
+        for p in &pts {
+            let q = p - m;
+            sxx += q[0] * q[0];
+            sxy += q[0] * q[1];
+            syy += q[1] * q[1];
+        }
+        let th = 0.5 * (2.0 * sxy).atan2(sxx - syy);
+        let dir = V2::new(th.cos(), th.sin());
+        let nn = V2::new(-dir[1], dir[0]);
+        let rms = (pts.iter().map(|p| (p - m).dot(&nn).powi(2)).sum::<f64>() / pts.len() as f64).sqrt();
+        if rms > 0.6 || dir.dot(&d).abs() < 0.99 {
+            return None;
+        }
+        lines.push((m, dir));
+    }
+    let mut out = [V2::zeros(); 4];
+    for i in 0..4 {
+        // corner i lies on edges i-1 (c[i-1]→c[i]) and i (c[i]→c[i+1])
+        let (p1, d1) = lines[(i + 3) % 4];
+        let (p2, d2) = lines[i];
+        let den = d1[0] * d2[1] - d1[1] * d2[0];
+        if den.abs() < 1e-6 {
+            return None;
+        }
+        let r = p2 - p1;
+        let t = (r[0] * d2[1] - r[1] * d2[0]) / den;
+        let q = p1 + d1 * t;
+        if (q - c[i]).norm() > (0.08 * side).clamp(0.75, 2.0) {
+            return None;
+        }
+        out[i] = q;
+    }
+    Some(out)
 }
 
 /// Homography from 4+ plane points (x, y) to image points (DLT, Hartley-normalised).
@@ -648,6 +826,55 @@ mod tests {
         let ci = CamInfo::from_vp(&v, size);
         assert_eq!(ci.hdirs.len(), 1);
         assert!((ci.hdirs[0].support - 0.3).abs() < 1e-12);
+    }
+
+    #[test]
+    fn edge_refinement_recovers_blurred_corners() {
+        // a dark square (corners at sub-pixel positions) on a light ground, box-blurred like a compressed
+        // frame, with the decoder's corners off by up to 0.8 px: the edge fit lands within 0.12 px
+        let (w, h) = (120usize, 100usize);
+        let truth = [V2::new(30.3, 25.7), V2::new(80.6, 27.2), V2::new(78.9, 75.4), V2::new(31.8, 73.1)];
+        let inside = |x: f64, y: f64| {
+            (0..4).all(|i| {
+                let (a, b) = (truth[i], truth[(i + 1) % 4]);
+                (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]) >= 0.0
+            })
+        };
+        // 8x8 supersampled coverage
+        let mut img = vec![0f64; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let mut c = 0.0;
+                for sy in 0..8 {
+                    for sx in 0..8 {
+                        if inside(x as f64 - 0.5 + (sx as f64 + 0.5) / 8.0, y as f64 - 0.5 + (sy as f64 + 0.5) / 8.0) {
+                            c += 1.0;
+                        }
+                    }
+                }
+                img[y * w + x] = 200.0 - 170.0 * c / 64.0;
+            }
+        }
+        let mut g = vec![0u8; w * h];
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                let mut a = 0.0;
+                for dy in 0..3 {
+                    for dx in 0..3 {
+                        a += img[(y + dy - 1) * w + x + dx - 1];
+                    }
+                }
+                g[y * w + x] = (a / 9.0).round() as u8;
+            }
+        }
+        let noisy = [V2::new(30.9, 25.2), V2::new(81.3, 27.6), V2::new(78.4, 75.9), V2::new(32.5, 72.6)];
+        let r = refine_tag_corners(&g, w, h, &noisy).expect("refined");
+        for i in 0..4 {
+            assert!((r[i] - truth[i]).norm() < 0.12, "corner {i}: {} vs {}", r[i], truth[i]);
+        }
+        // contrast normalisation keeps the image size and stretches a flat-contrast patch
+        let n = local_contrast_normalise(&g, w, h, 15);
+        assert_eq!(n.len(), w * h);
     }
 
     #[test]

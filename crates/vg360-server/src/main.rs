@@ -288,7 +288,15 @@ pub(crate) fn process(app: &App, rgb: &Rgb, camera: &str, t: f64, source: FrameS
     let (v, frame) = app.engine.lock().unwrap().analyse(rgb, camera, t)?;
     if let Some(cal) = app.calib.as_ref().filter(|_| feeds_tamper_monitor(app, camera, source)) {
         // the tamper monitor runs on server time, never the frame's `t`
-        if let Some((chk, Some((from, to)))) = cal.observe(camera, rgb) {
+        let seen = cal.observe(camera, rgb);
+        if let Some(l) = seen.as_ref().and_then(|(chk, _)| chk.get("lens_changed")) {
+            app.evidence.camera_event(camera, "lens-health-changed", json!({"t": now(), "lens": l}));
+            eprintln!(
+                "calibration guard {camera}: lens {} -> {} (sharpness {} contrast {} of the reference)",
+                l["from"], l["to"], l["sharpness"], l["contrast"]
+            );
+        }
+        if let Some((chk, Some((from, to)))) = seen {
             let voided = from.pending && !to.pending;
             app.evidence.camera_event(camera, "calibration-guard-state-changed",
                 json!({"t": chk["t"], "frame_t": t, "from_state": from.state.label(), "to_state": to.state.label(), "proposal_voided": voided, "check": chk["check"]}));
@@ -495,14 +503,35 @@ pub(crate) fn apply_twin(app: &App, v: Value, save: bool) -> Result<Value, (Stat
         let s = lk(&app.site);
         (s.cameras.iter().filter_map(|c| Some((c.name.clone(), c.twin_camera.clone()?))).collect::<Vec<_>>(), s.nouns.clone())
     };
-    let mut a = twin::apply(&v, &links, &nouns).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    // Calibrated cameras live in the GA drawing's plan frame; the twin has its own. Zones drawn on the GA
+    // win; otherwise the twin's are moved into the GA frame when the mast positions agree, and dropped
+    // (with a warning) when they do not.
+    let mut frames = std::collections::BTreeMap::new();
+    if let Some(cal) = &app.calib {
+        let al = cal.align_twin(&v, &links);
+        if let Some(al) = &al {
+            for n in &al.cameras {
+                frames.insert(n.clone(), if al.ok { twin::ZoneFrame::Moved(al.xf) } else { twin::ZoneFrame::Off });
+            }
+            eprintln!("calibration: Rig Twin vs GA frame: {}", al.note);
+            app.evidence.camera_event("site", "twin-calibration-alignment", serde_json::to_value(al).unwrap_or_default());
+        }
+        *lk(&cal.twin_align) = al.map(|a| serde_json::to_value(a).unwrap_or_default()).unwrap_or(Value::Null);
+    }
+    let mut a = twin::apply(&v, &links, &nouns, &frames).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     if let Some(cal) = &app.calib {
         for (name, site) in a.sites.iter_mut() {
             if let Some(c) = cal.runtime_camera(name) {
                 site.camera = Some(c); // the calibrated camera replaces the twin's model
                 site.lens = cal.runtime_lens(name);
+                match cal.ga_zones(name, &nouns) {
+                    Some(Ok(z)) => site.zones = z,
+                    Some(Err(e)) => return Err((StatusCode::BAD_REQUEST, e)),
+                    None => {}
+                }
             }
         }
+        a.zones = a.sites.iter().map(|(_, s)| s.zones.len()).sum();
     }
     {
         let mut e = app.engine.lock().unwrap();
@@ -619,10 +648,19 @@ pub(crate) fn calibration_to_engine(app: &App, cam: &str, reset: bool, why: &str
             }
         }
     } else {
-        // no calibration any more (dropped by a run): no calibrated model either
+        // no calibration any more (dropped by a run): no calibrated model either; zones from the GA drawing
         let rc = cal.runtime_camera(cam);
         let lens = rc.as_ref().and_then(|_| cal.runtime_lens(cam));
-        lk(&app.engine).camera.set_site(cam, vg360_engine::CameraSite { zones: vec![], px_per_metre: None, camera: rc, lens });
+        let nouns = lk(&app.site).nouns.clone();
+        let zones = match cal.ga_zones(cam, &nouns) {
+            Some(Ok(z)) => z,
+            Some(Err(e)) => {
+                eprintln!("calibration {cam}: {e}");
+                vec![]
+            }
+            None => vec![],
+        };
+        lk(&app.engine).camera.set_site(cam, vg360_engine::CameraSite { zones, px_per_metre: None, camera: rc, lens });
     }
     if reset {
         let ok = lk(&app.engine).camera.reset_reference(cam);
@@ -855,7 +893,7 @@ fn user_cmd(args: &[String]) -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "usage: vg360-server serve --bundle DIR (--users FILE | --no-auth) [--addr 0.0.0.0:8000] [--threads N] [--state DIR]\n                    [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--gate approval+mcc|mcc|off] [--validation FILE] [--rules-config FILE]\n       vg360-server user add|key|list|remove --users FILE [--name NAME] [--role ROLE ...]\n       vg360-server frame --bundle DIR IMAGE [--camera ID] [--t SECONDS]\n       vg360-server run --config site.toml   (built with the `cameras` feature)\n       vg360-server tune-scored --bundle DIR --labels FILE [--rule ID] [--question ID] [--holdout 0.3] [--seed 1] [--write] [--validation FILE]\n       vg360-server calibrate --ga ga_deck.json --frames DIR --out OUT [--lens lens.json] [--no-lens-estimate]   (rig camera calibration, as vg360-calib)";
+    let usage = "usage: vg360-server serve --bundle DIR (--users FILE | --no-auth) [--addr 0.0.0.0:8000] [--threads N] [--state DIR]\n                    [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--gate approval+mcc|mcc|off] [--validation FILE] [--rules-config FILE]\n       vg360-server user add|key|list|remove --users FILE [--name NAME] [--role ROLE ...]\n       vg360-server frame --bundle DIR IMAGE [--camera ID] [--t SECONDS]\n       vg360-server run --config site.toml   (built with the `cameras` feature)\n       vg360-server tune-scored --bundle DIR --labels FILE [--rule ID] [--question ID] [--holdout 0.3] [--seed 1] [--write] [--validation FILE]\n       vg360-server calibrate --ga ga_deck.json --frames DIR --out OUT [--lens lens.json] [--no-lens-estimate]   (rig camera calibration, as vg360-calib)\n       vg360-server ga-vectorise --drawing GA.png --mounts MOUNTS.json --out ga_deck.json [--check CHECK.png]   (GA sheet -> vg360.ga-deck/v1)";
     let run = || -> Result<(), String> {
         match args.get(1).map(String::as_str) {
             Some("serve") => {
@@ -956,7 +994,7 @@ fn main() {
                     twin: None,
                     twin_applied_at: None,
                     twin_path: Some(state.join("twin.json")),
-                    nouns,
+                    nouns: nouns.clone(),
                     guard: gcfg.is_some(),
                     guard_text,
                 };
@@ -983,10 +1021,15 @@ fn main() {
                             if let (Some(rc), Some(k)) = (cal.runtime_camera(name), cfg.cameras.iter().find(|k| &k.name == name))
                             {
                                 if k.twin_camera.is_none() {
+                                    // zones drawn on the GA drawing: in the calibration's frame
+                                    let zones = match cal.ga_zones(name, &nouns) {
+                                        Some(z) => z?,
+                                        None => vec![],
+                                    };
                                     e.camera.set_site(
                                         name,
                                         vg360_engine::CameraSite {
-                                            zones: vec![],
+                                            zones,
                                             px_per_metre: None,
                                             camera: Some(rc),
                                             lens: cal.runtime_lens(name),
@@ -1016,6 +1059,7 @@ fn main() {
             Some("user") => user_cmd(&args),
             Some("tune-scored") => tune::tune_cmd(&args),
             Some("calibrate") => vg360_calib::site::cli(&args[2..]),
+            Some("ga-vectorise") => vg360_calib::vectorise::cli(&args[2..]),
             Some("frame") => {
                 let mut eng = load(&args)?;
                 let path = args
@@ -1059,7 +1103,7 @@ mod tests {
         .unwrap();
         t["cameras"][0]["res"] = json!("0x720");
         let id = t["cameras"][0]["id"].as_str().unwrap().to_string();
-        let e = twin::apply(&t, &[("site-cam".into(), id)], &twin::default_nouns()).err().unwrap();
+        let e = twin::apply(&t, &[("site-cam".into(), id)], &twin::default_nouns(), &Default::default()).err().unwrap();
         let r = twin_reply(Err((StatusCode::BAD_REQUEST, e.clone())));
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();

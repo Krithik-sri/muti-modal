@@ -25,8 +25,22 @@ pub struct Applied {
     pub calibrations: Vec<(String, Value)>,
 }
 
-/// `links`: (site camera name, twin camera id).
-pub fn apply(twin: &Value, links: &[(String, String)], nouns: &BTreeMap<String, String>) -> Result<Applied, String> {
+/// How a camera's twin zones are placed: as drawn (the twin's plan is the camera's), moved by a rigid
+/// transform (θ, tx, ty) into the calibration's GA frame, or not at all (the plans do not agree).
+#[derive(Clone, Copy, Debug)]
+pub enum ZoneFrame {
+    Twin,
+    Moved([f64; 3]),
+    Off,
+}
+
+/// `links`: (site camera name, twin camera id); `frames`: per site camera (missing: as drawn).
+pub fn apply(
+    twin: &Value,
+    links: &[(String, String)],
+    nouns: &BTreeMap<String, String>,
+    frames: &BTreeMap<String, ZoneFrame>,
+) -> Result<Applied, String> {
     let cams = vg360_geom::twin::cameras(twin)?;
     let zones = vg360_geom::twin::zones(twin);
     let mut out = Applied { sites: vec![], cameras: 0, zones: 0, rules_on: 0, calibrations: vec![] };
@@ -39,9 +53,25 @@ pub fn apply(twin: &Value, links: &[(String, String)], nouns: &BTreeMap<String, 
             return Err(format!("camera {name:?}: twin camera {tid:?} is a fisheye; deck grounding needs a pinhole camera"));
         }
         let mut zs = Vec::new();
+        let frame = frames.get(name).copied().unwrap_or(ZoneFrame::Twin);
         for z in zones.iter().filter(|z| z.cameras.is_empty() || z.cameras.iter().any(|c| c == tid)) {
-            let poly: Vec<(i64, i64)> =
-                z.polygon.iter().map(|p| ((p[0] * 1000.0).round() as i64, (p[1] * 1000.0).round() as i64)).collect();
+            let mv = |p: &[f64; 2]| match frame {
+                ZoneFrame::Moved([th, tx, ty]) => {
+                    [th.cos() * p[0] - th.sin() * p[1] + tx, th.sin() * p[0] + th.cos() * p[1] + ty]
+                }
+                _ => *p,
+            };
+            if matches!(frame, ZoneFrame::Off) {
+                continue;
+            }
+            let poly: Vec<(i64, i64)> = z
+                .polygon
+                .iter()
+                .map(|p| {
+                    let q = mv(p);
+                    ((q[0] * 1000.0).round() as i64, (q[1] * 1000.0).round() as i64)
+                })
+                .collect();
             for (k, noun) in z.rules.iter().filter_map(|r| nouns.get(r)).enumerate() {
                 let id = if k == 0 { z.id.clone() } else { format!("{}-{noun}", z.id) };
                 zs.push(deck_zone(&id, noun, &poly).map_err(|e| format!("twin zone {}: {e}", z.id))?);
@@ -74,7 +104,7 @@ mod tests {
         let cams = vg360_geom::twin::cameras(&twin).unwrap();
         let pin: Vec<_> = cams.iter().filter(|c| c.lens.is_none()).collect();
         let links: Vec<(String, String)> = pin.iter().map(|c| (format!("site-{}", c.id), c.id.clone())).collect();
-        let a = apply(&twin, &links, &default_nouns()).unwrap();
+        let a = apply(&twin, &links, &default_nouns(), &BTreeMap::new()).unwrap();
         assert_eq!(a.cameras, pin.len());
         assert!(a.zones > 0, "the rig twin has zones with rules on");
         // the engine's integer deck map (aligned: identity compensation; 500 m reach) agrees with
@@ -121,9 +151,9 @@ mod tests {
             let mut t = twin.clone();
             t["cameras"][0][k] = bad;
             t["cameras"][0].as_object_mut().unwrap().remove("lens");
-            let e = apply(&t, &links, &default_nouns()).err().unwrap_or_else(|| panic!("{k}: accepted"));
+            let e = apply(&t, &links, &default_nouns(), &BTreeMap::new()).err().unwrap_or_else(|| panic!("{k}: accepted"));
             assert!(e.contains(why), "{k}: {e}");
         }
-        assert!(apply(&json!({"vg360_twin": 2}), &links, &default_nouns()).is_err());
+        assert!(apply(&json!({"vg360_twin": 2}), &links, &default_nouns(), &BTreeMap::new()).is_err());
     }
 }

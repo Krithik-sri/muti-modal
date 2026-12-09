@@ -472,6 +472,31 @@ pub fn calibration(app: &App, who: &Identity) -> String {
             st["blind_spots"][0]["area_m2"]
         );
     }
+    // plan frame of the zones on calibrated cameras
+    {
+        let nz = st["zones"].as_array().map(|z| z.len()).unwrap_or(0);
+        let ta = crate::lk(&cal.twin_align).clone();
+        let mut x = String::new();
+        if nz > 0 {
+            let _ = write!(
+                x,
+                r#"<p><span class="pill ok">GA zones</span> {nz} zone(s) drawn on the GA drawing are used on the calibrated cameras: same plan frame as the calibration by construction.</p>"#
+            );
+        }
+        if !ta.is_null() {
+            let tone = if ta["ok"] == true { "ok" } else { "bad" };
+            let _ = write!(
+                x,
+                r#"<p><span class="pill {tone}">Rig Twin {}</span> {}{}</p>"#,
+                if ta["ok"] == true { "aligned" } else { "NOT aligned" },
+                esc(ta["note"].as_str().unwrap_or("")),
+                if nz > 0 { " (GA zones take precedence on calibrated cameras)" } else { "" }
+            );
+        }
+        if !x.is_empty() {
+            let _ = write!(b, r#"<section class="card"><h3>Zones and plan frame</h3>{x}</section>"#);
+        }
+    }
     for (name, (id, why)) in crate::lk(&cal.uncalibrated).iter() {
         let _ = write!(
             b,
@@ -524,8 +549,31 @@ pub fn calibration(app: &App, who: &Identity) -> String {
             .as_ref()
             .map(|l| {
                 let k = &l["check"];
+                let lens = &k["lens"];
+                let lens_txt = if lens.is_null() {
+                    String::new()
+                } else {
+                    let st = lens["status"].as_str().unwrap_or("");
+                    let tone = match st {
+                        "OK" => "ok",
+                        "DEGRADED" => "bad",
+                        _ => "warn",
+                    };
+                    format!(
+                        r#"<br>lens <span class="pill {tone}">{}</span> sharpness {} · contrast {} of the reference (median of {} checks){}"#,
+                        esc(st),
+                        lens["sharpness"],
+                        lens["contrast"],
+                        lens["samples"],
+                        match st {
+                            "DEGRADED" => " — clean the lens or housing window, then propose and confirm the calibration again",
+                            "WARN" => " — schedule a lens clean",
+                            _ => "",
+                        }
+                    )
+                };
                 format!(
-                    "{} · deck shift {} m · rotation {}° · {} consecutive{}",
+                    "{} · deck shift {} m · rotation {}° · {} consecutive{}{}",
                     esc(k["class"].as_str().unwrap_or("")),
                     k["deck_shift_p90_m"],
                     k["rotation_deg"],
@@ -534,7 +582,8 @@ pub fn calibration(app: &App, who: &Identity) -> String {
                         format!(" · <b>ALARM {}</b>", esc(k["alarm_class"].as_str().unwrap_or("")))
                     } else {
                         String::new()
-                    }
+                    },
+                    lens_txt
                 )
             })
             .unwrap_or_else(|| match &c.unmonitored {

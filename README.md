@@ -357,7 +357,16 @@ vg360-server calibrate --ga ga_deck.json --frames snapshots/ --out calib/   # tw
 The same pipeline runs inside the server: with `[calibration] ga = "ga_deck.json"`, an engineer presses
 **Calibrate now** on the console's Calibration page; the server takes snapshots from the live cameras,
 calibrates in a background thread, keeps the previous results in `history/`, and hot-reloads the new ones
-as proposals by that engineer (another engineer confirms).
+as proposals by that engineer (another engineer confirms). A run survives a server restart.
+
+- `vg360-server ga-vectorise --drawing ga.png --mounts mounts.json --out ga_deck.json` turns a scanned or
+  exported GA sheet into the GA JSON (the notebook's vectoriser, ported); the console can also take the
+  sheet directly (`ga = "ga.png"`, `ga_mounts = …`).
+- Zones drawn on the GA are in the calibration's plan frame by construction; Rig Twin zones on calibrated
+  cameras are fitted to it from the mast positions and refused when they do not agree (`twin_tol_m`).
+- Tag detection is hardened for H.264 streams (multi-pass corner median, edge-line refinement, contrast
+  normalisation), and the guard watches slow lens degradation (sharpness and contrast against the
+  reference over 10 minutes: WARN / DEGRADED).
 
 The run covers the temporal median, LSD lines, vanishing points (focal length, up, deck axes), AprilTag
 detection, IPPE and a joint bundle adjustment with VP priors, held-out tag checkpoints and a quality gate.

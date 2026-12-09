@@ -56,6 +56,42 @@ pub struct SiteOut {
     pub unlinked: Vec<crate::calibrate::Unlinked>,
 }
 
+/// `zones` of a GA drawing (drawing units) → metres in the calibrated plan frame. Each zone:
+/// `{id, name?, rules: ["red" | "height" | "lift" | …] (twin rule ids) or noun: "restricted-area",
+/// cameras?: [GA camera ids], polygon: [[x, y], …] | center: [x, y] + r}`.
+pub fn ga_zones_m(ga: &Value, m_per_du: f64) -> Result<Vec<Value>, String> {
+    let mut out = vec![];
+    for (i, z) in ga["zones"].as_array().into_iter().flatten().enumerate() {
+        let id = z["id"].as_str().map(str::to_string).unwrap_or_else(|| format!("GA-Z{:02}", i + 1));
+        let poly: Vec<[f64; 2]> = if let Some(p) = z["polygon"].as_array() {
+            p.iter()
+                .map(|q| Some([q[0].as_f64()? * m_per_du, q[1].as_f64()? * m_per_du]))
+                .collect::<Option<_>>()
+                .ok_or(format!("GA zone {id}: bad polygon"))?
+        } else if let (Some(cx), Some(cy), Some(r)) = (z["center"][0].as_f64(), z["center"][1].as_f64(), z["r"].as_f64()) {
+            (0..24)
+                .map(|k| {
+                    let a = k as f64 * std::f64::consts::TAU / 24.0;
+                    [(cx + r * a.cos()) * m_per_du, (cy + r * a.sin()) * m_per_du]
+                })
+                .collect()
+        } else {
+            return Err(format!("GA zone {id}: needs polygon or center + r"));
+        };
+        if poly.len() < 3 {
+            return Err(format!("GA zone {id}: fewer than 3 corners"));
+        }
+        let mut rules: Vec<Value> = z["rules"].as_array().cloned().unwrap_or_default();
+        if rules.is_empty() && z["rules"].is_string() {
+            rules.push(z["rules"].clone());
+        }
+        out.push(json!({"id": id, "name": z["name"].as_str().unwrap_or(""), "rules": rules, "noun": z["noun"],
+                        "cameras": z["cameras"].as_array().cloned().unwrap_or_default(),
+                        "polygon_m": poly.iter().map(|p| [round(p[0], 3), round(p[1], 3)]).collect::<Vec<_>>()}));
+    }
+    Ok(out)
+}
+
 pub fn tag_meta(ga: &Value) -> Result<BTreeMap<u32, TagMeta>, String> {
     let tags = ga["apriltags"]
         .as_array()
@@ -230,6 +266,12 @@ pub fn calibrate_site(ga: &Value, frames: &BTreeMap<String, Frames>, o: &Options
     site["site"] = json!(model.site);
     site["deck"] = json!(model.deck);
     site["cameras"] = json!(out.keys().collect::<Vec<_>>());
+    // zones drawn on the GA drawing: in the calibration's own plan frame by construction (no second
+    // plan to keep aligned)
+    if use_ga {
+        site["zones"] = json!(ga_zones_m(ga, model.scale_m_per_du)?);
+        site["plan_frame"] = json!({"from": "GA drawing", "m_per_du": model.scale_m_per_du});
+    }
     report["tags"] = json!(tags
         .iter()
         .map(|(id, p)| {
