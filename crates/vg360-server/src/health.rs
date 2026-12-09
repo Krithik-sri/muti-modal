@@ -1,8 +1,6 @@
 //! Per-camera calibration health: one verdict (OK / AUTO_CORRECTING / NEEDS_ASSISTANCE) with a reason, a
 //! plain-words detail and the next step, derived from the stream, the engine's guard and the calibration.
 //! Pure: no I/O.
-// wired in by the server in the next change
-#![allow(dead_code)]
 
 use serde::Serialize;
 use vg360_calib::guard::CalState;
@@ -156,9 +154,14 @@ pub fn derive(i: &Inputs) -> Status {
         );
     }
     let paused_moved = g.is_some_and(|g| g.mode == MODE_PAUSED && g.status == ST_MOVED);
-    let invalid = c.is_some_and(|c| c.state == CalState::Invalid);
-    if invalid || paused_moved {
-        let d = if invalid { "calibration INVALID" } else { "camera moved beyond automatic correction" };
+    // A never-confirmed camera is INVALID in the lifecycle too (and an invalidation clears the confirmation),
+    // so INVALID alone reads as "moved" only while confirmed or while the tamper monitor sees the shift;
+    // otherwise rule 6 (not confirmed) explains it.
+    let moved = c.is_some_and(|c| {
+        c.state == CalState::Invalid && (c.confirmed || (c.alarm && c.alarm_class.as_deref() == Some("SHIFTED")))
+    });
+    if moved || paused_moved {
+        let d = if moved { "calibration INVALID: the camera moved" } else { "camera moved beyond automatic correction" };
         return assist(Reason::MovedTooFar, d, "re-run vg360-calib, then propose and confirm the new calibration");
     }
     if c.is_some_and(|c| c.needs_review) {
@@ -169,8 +172,13 @@ pub fn derive(i: &Inputs) -> Status {
         );
     }
     if let Some(c) = c.filter(|c| !c.confirmed) {
-        let d =
-            if c.pending { "proposed, awaiting an engineer's confirmation" } else { "calibration not confirmed by an engineer" };
+        let d = if c.pending {
+            "proposed, awaiting an engineer's confirmation"
+        } else if c.state == CalState::Invalid {
+            "calibration not confirmed, or invalidated since its last confirmation"
+        } else {
+            "calibration not confirmed by an engineer"
+        };
         return assist(Reason::NotConfirmed, d, "an engineer proposes and a second engineer confirms on the Calibration page");
     }
     if let Some(why) = c.and_then(|c| c.unmonitored.as_deref()) {
@@ -271,6 +279,14 @@ mod tests {
         let mut i = base();
         i.cal.as_mut().unwrap().state = CalState::Invalid;
         check("4 invalid", i, na, Some(Reason::MovedTooFar));
+        let mut i = base();
+        let c = i.cal.as_mut().unwrap();
+        (c.state, c.confirmed, c.alarm, c.alarm_class) = (CalState::Invalid, false, true, Some("SHIFTED".into()));
+        check("4 invalidated, still shifted", i, na, Some(Reason::MovedTooFar));
+        let mut i = base();
+        let c = i.cal.as_mut().unwrap();
+        (c.state, c.confirmed) = (CalState::Invalid, false);
+        check("6 never confirmed (INVALID by default)", i, na, Some(Reason::NotConfirmed));
         let mut i = base();
         i.guard = Some(gv("Moved", "Paused"));
         check("4 moved paused", i, na, Some(Reason::MovedTooFar));

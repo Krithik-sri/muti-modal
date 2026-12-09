@@ -533,14 +533,17 @@ fn camera_loop(sources: &[Source], bell: &Arc<Bell>, period: Duration, app: &cra
                         "no frame"
                     };
                     app.live.set_error(&name, &format!("stream stalled: {why} for {:.0} s", stall_after.as_secs_f64()));
+                    crate::update_health(app, &name, None);
                     eprintln!("{}: {why} for {:.0} s: stream stalled", s.camera.label(), stall_after.as_secs_f64());
                 }
                 crate::lk(&app.status)
-                    .entry(name)
+                    .entry(name.clone())
                     .or_insert_with(|| json!({}))
                     .as_object_mut()
                     .unwrap()
                     .insert("health".into(), health);
+                // a camera with no new frame still gets a status (and reaches STREAM_DOWN after the stall timeout)
+                crate::update_health(app, &name, None);
                 continue;
             };
             last[i] = Some(Instant::now());
@@ -574,6 +577,7 @@ fn camera_loop(sources: &[Source], bell: &Arc<Bell>, period: Duration, app: &cra
                     }
                     Err(e) => {
                         app.live.set_error(&name, &e);
+                        crate::update_health(app, &name, None);
                         if warned.insert(format!("{name}:{e}")) {
                             eprintln!("{}: {e}", s.camera.label());
                         }

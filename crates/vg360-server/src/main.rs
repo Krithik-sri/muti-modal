@@ -20,7 +20,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use vg360_engine::vg360_core::imageops::{resize_bilinear, Rgb};
@@ -93,6 +93,8 @@ pub(crate) struct App {
     pub calib: Option<calib::Calibrations>,
     /// this app, for background work started from a frame (calibration runs)
     pub me: std::sync::Weak<App>,
+    /// each camera's calibration-health verdict (see `update_health`)
+    pub health: Mutex<BTreeMap<String, health::Status>>,
 }
 
 impl App {
@@ -138,6 +140,7 @@ impl App {
             gate,
             security,
             calib,
+            health: Mutex::new(BTreeMap::new()),
         })
     }
 }
@@ -343,6 +346,64 @@ pub(crate) fn catch_panic<R>(f: impl FnOnce() -> R) -> Result<R, String> {
     })
 }
 
+/// The change events of a camera's health verdict: none while health and reason stay as they were.
+fn health_events(_camera: &str, prev: Option<&health::Status>, next: &health::Status) -> Vec<(&'static str, Value)> {
+    if prev.is_some_and(|p| p.same_state(next)) {
+        return Vec::new();
+    }
+    let reason = |s: &health::Status| s.reason.map(|r| r.label());
+    let mut ev = vec![(
+        "calibration-health-changed",
+        json!({"from": prev.map(|p| p.health.label()), "from_reason": prev.and_then(reason), "to": next.health.label(),
+               "reason": reason(next), "detail": next.detail, "next_step": next.next_step}),
+    )];
+    let was_assist = prev.is_some_and(|p| p.health == health::Health::NeedsAssistance && p.reason == next.reason);
+    if next.health == health::Health::NeedsAssistance && !was_assist {
+        ev.push((
+            "manual-assistance-required",
+            json!({"reason": reason(next), "detail": next.detail, "next_step": next.next_step}),
+        ));
+    }
+    ev
+}
+
+/// Recompute a camera's calibration health from the stream, the engine's guard and the calibration; record
+/// a change in the evidence, and publish it to the console. `guard`: the engine's guard JSON of the frame
+/// just analysed (None: the last one in the status). Never holds two locks at once.
+pub(crate) fn update_health(app: &App, camera: &str, guard: Option<&Value>) {
+    let (stream_error, has_frame) = {
+        let cams = rd(&app.live.cams);
+        cams.get(camera).map(|c| (c.error.clone(), c.frames > 0)).unwrap_or((None, false))
+    };
+    let guard = match guard {
+        Some(g) => health::GuardView::from_json(g),
+        None => {
+            let g = lk(&app.status).get(camera).map(|s| s["guard"].clone());
+            g.as_ref().and_then(health::GuardView::from_json)
+        }
+    };
+    let cal = app.calib.as_ref().and_then(|c| c.health_view(camera));
+    let status = health::derive(&health::Inputs { stream_error, has_frame, guard, cal });
+    let prev = {
+        let mut h = lk(&app.health);
+        h.insert(camera.to_string(), status.clone())
+    };
+    let events = health_events(camera, prev.as_ref(), &status);
+    for (ty, data) in &events {
+        app.evidence.camera_event(camera, ty, data.clone());
+    }
+    if !events.is_empty() {
+        let from = prev.as_ref().map(|p| p.health.label()).unwrap_or("none");
+        eprintln!(
+            "health {camera}: {from} -> {} ({}: {})",
+            status.health.label(),
+            status.reason.map(|r| r.label()).unwrap_or("-"),
+            status.detail
+        );
+    }
+    app.live.set_health(camera, serde_json::to_value(&status).unwrap_or(Value::Null));
+}
+
 /// Analyse one picture and feed the console: live frame, alerts with snapshots and evidence, guard changes.
 pub(crate) fn process(app: &App, rgb: &Rgb, camera: &str, t: f64, source: FrameSource) -> Result<Value, String> {
     let (v, frame) = analyse_guarded(app, rgb, camera, t)?;
@@ -377,6 +438,7 @@ pub(crate) fn process(app: &App, rgb: &Rgb, camera: &str, t: f64, source: FrameS
         }
     }
     app.live.frame(camera, &v, &frame);
+    update_health(app, camera, Some(&v["guard"]));
     let guard = &v["guard"];
     if !guard.is_null() {
         let now = (guard["label"].to_string(), guard["mode"].to_string());
@@ -470,9 +532,9 @@ async fn models(axum::Extension(app): axum::Extension<AppRef>) -> Json<Value> {
 }
 
 async fn cameras(axum::Extension(app): axum::Extension<AppRef>) -> Json<Value> {
-    Json(
-        json!({"object": "list", "data": crate::lk(&app.status).iter().map(|(k, v)| json!({"camera": k, "status": v})).collect::<Vec<_>>()}),
-    )
+    let health = crate::lk(&app.health).clone();
+    Json(json!({"object": "list", "data": crate::lk(&app.status).iter()
+        .map(|(k, v)| json!({"camera": k, "status": v, "calibration_health": health.get(k)})).collect::<Vec<_>>()}))
 }
 
 fn html(s: String) -> Response {
@@ -832,6 +894,7 @@ fn router(app: AppRef) -> Router {
         .route("/twin/index.html", get(|| async { asset("text/html; charset=utf-8", include_str!("../static/twin/index.html")) }))
         .route("/api/live", get(|X(a): X<AppRef>| async move { Json(a.live.snapshot()) }))
         .route("/api/live/events", get(live_events))
+        .route("/api/health", get(|X(a): X<AppRef>| async move { Json(json!({"cameras": &*lk(&a.health)})) }))
         .route("/api/live/{cam}/frame.jpg", get(live_jpeg))
         .route("/api/evidence/{id}/snapshot.jpg", get(evidence_jpeg))
         .route("/api/signals", post(signals))
@@ -1171,6 +1234,33 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use health::{Health, Reason, Status};
+
+    fn st(health: Health, reason: Option<Reason>, detail: &str) -> Status {
+        Status { health, reason, detail: detail.into(), next_step: "n".into() }
+    }
+
+    #[test]
+    fn health_events_fire_on_state_changes_only() {
+        let ok = st(Health::Ok, None, "");
+        fn names(v: Vec<(&'static str, Value)>) -> Vec<&'static str> {
+            v.into_iter().map(|e| e.0).collect()
+        }
+        let e = health_events("C", None, &ok);
+        assert_eq!(names(e.clone()), ["calibration-health-changed"]);
+        assert_eq!((e[0].1["from"].clone(), e[0].1["to"].clone()), (Value::Null, json!("OK")));
+        assert!(health_events("C", Some(&ok), &ok).is_empty());
+        let down = st(Health::NeedsAssistance, Some(Reason::StreamDown), "a");
+        let e = health_events("C", Some(&ok), &down);
+        assert_eq!(names(e.clone()), ["calibration-health-changed", "manual-assistance-required"]);
+        assert_eq!((e[0].1["from"].clone(), e[0].1["reason"].clone()), (json!("OK"), json!("STREAM_DOWN")));
+        assert!(health_events("C", Some(&down), &st(Health::NeedsAssistance, Some(Reason::StreamDown), "b")).is_empty());
+        let blocked = st(Health::NeedsAssistance, Some(Reason::Blocked), "x");
+        let lost = st(Health::NeedsAssistance, Some(Reason::ViewLost), "y");
+        let e = health_events("C", Some(&blocked), &lost);
+        assert_eq!(names(e.clone()), ["calibration-health-changed", "manual-assistance-required"]);
+        assert_eq!(e[0].1["from_reason"], "BLOCKED");
+    }
 
     /// A panic while a lock is held (an engine bug on some frame) must not take every later request down.
     #[test]

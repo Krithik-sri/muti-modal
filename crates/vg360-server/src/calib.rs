@@ -555,6 +555,23 @@ impl Calibrations {
         })
     }
 
+    /// The calibration side of the camera's health verdict. None: not under calibration management.
+    pub fn health_view(&self, name: &str) -> Option<crate::health::CalView> {
+        let g = self.cams();
+        let c = g.get(name)?;
+        let lc = lifecycle(&c.p);
+        let check = c.last.as_ref().map(|l| &l["check"]);
+        Some(crate::health::CalView {
+            state: lc.state,
+            pending: lc.pending,
+            confirmed: c.p.confirmed_by.is_some(),
+            needs_review: needs_review(&c.record),
+            unmonitored: c.unmonitored.clone(),
+            alarm: check.and_then(|k| k["alarm"].as_bool()).unwrap_or(false),
+            alarm_class: check.and_then(|k| k["alarm_class"].as_str()).map(str::to_string),
+        })
+    }
+
     /// One frame of a calibrated camera: every `every_s` of **server** time, a tamper check; returns the
     /// check and, when the lifecycle changed (state, or a pending proposal voided), (from, to). The
     /// feature matching runs outside the cameras lock.
@@ -1317,6 +1334,47 @@ mod tests {
     fn rgb(img: &image::GrayImage) -> Rgb {
         let data = img.pixels().flat_map(|p| [p.0[0]; 3]).collect();
         Rgb { w: img.width() as usize, h: img.height() as usize, data }
+    }
+
+    fn health_of(c: &Calibrations, has_frame: bool) -> crate::health::Status {
+        use crate::health::{derive, GuardView, Inputs};
+        let g = GuardView { status: "Ok".into(), mode: "Aligned".into(), suspended: None, reference_ready: true };
+        derive(&Inputs { stream_error: None, has_frame, guard: Some(g), cal: c.health_view("S1") })
+    }
+
+    #[test]
+    fn health_follows_the_calibration_lifecycle() {
+        use crate::health::{Health, Reason};
+        let (dir, state) = setup("health", record("CAM-01", 0.0, "PROPOSED"));
+        let c = load(&dir, &state);
+        assert!(c.health_view("NOPE").is_none());
+        // a camera never proposed starts INVALID in the lifecycle: it reads as "not confirmed", not "moved"
+        let s = health_of(&c, true);
+        assert_eq!((s.health, s.reason), (Health::NeedsAssistance, Some(Reason::NotConfirmed)), "{s:?}");
+        c.propose("S1", "alice").unwrap();
+        // proposed but not yet confirmed: still INVALID (only a confirmation makes the state OK)
+        assert!(c.health_view("S1").unwrap().pending);
+        let s = health_of(&c, true);
+        assert_eq!(s.reason, Some(Reason::NotConfirmed));
+        assert!(s.detail.contains("awaiting"), "{s:?}");
+        c.confirm("S1", "bob").unwrap();
+        let s = health_of(&c, true);
+        assert_eq!((s.health, s.reason), (Health::Ok, None), "{s:?}");
+        // the camera is moved far: the tamper monitor invalidates the calibration
+        let moved = rgb(&scene(150));
+        let mut t = crate::now();
+        for _ in 0..30 {
+            t += 2.0;
+            c.observe_at("S1", &moved, t);
+            if c.health_view("S1").unwrap().state == CalState::Invalid {
+                break;
+            }
+        }
+        let v = c.health_view("S1").unwrap();
+        assert_eq!(v.state, CalState::Invalid, "{v:?}");
+        let s = health_of(&c, true);
+        assert_eq!(s.health, Health::NeedsAssistance);
+        assert!(matches!(s.reason, Some(Reason::MovedTooFar | Reason::ViewLost | Reason::Blocked)), "{s:?}");
     }
 
     #[test]
