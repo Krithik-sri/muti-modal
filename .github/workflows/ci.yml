@@ -9,6 +9,21 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
       - run: cargo build --workspace --locked
       - run: cargo test --workspace --locked   # the OpenVINO end-to-end test skips without VG360_BUNDLE
+  aarch64:
+    # the Raspberry Pi 5 target (docs/user-guide/raspberry-pi.md): build and test on ARM64, and check
+    # that OpenVINO's ARM64 runtime loads and sees the CPU
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev python3-venv
+      - run: cargo build --release --workspace --locked
+      - run: cargo test --release --workspace --locked
+      - run: |
+          python3 -m venv /tmp/ov && /tmp/ov/bin/pip install -q openvino
+          /tmp/ov/bin/python -c "import openvino; d = openvino.Core().available_devices; print(d); assert 'CPU' in d"
+          ls "$(/tmp/ov/bin/python -c "import openvino, os; print(os.path.join(os.path.dirname(openvino.__file__), 'libs'))")"/libopenvino_c.so*
+          file target/release/vg360-server | grep -q aarch64
   golden-fresh:
     # regenerate the core vectors from the notebook's own functions, then the Rust port must still match
     runs-on: ubuntu-latest

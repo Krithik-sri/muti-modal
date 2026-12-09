@@ -1,0 +1,28 @@
+[Unit]
+Description=VisionGuard360 site server
+Wants=network-online.target time-sync.target
+After=network-online.target time-sync.target
+
+[Service]
+User=vg360
+Group=vg360
+WorkingDirectory=/opt/vg360
+# OpenVINO's ARM64 runtime: the path printed by step 3 of the install
+Environment=LD_LIBRARY_PATH=/opt/vg360/openvino/lib/python3.13/site-packages/openvino/libs
+# prefer the Pi 5's hardware H.265 decoder when GStreamer has a choice
+Environment=GST_PLUGIN_FEATURE_RANK=v4l2slh265dec:MAX
+ExecStart=/opt/vg360/bin/vg360-server run --config /opt/vg360/site.toml
+Restart=always
+RestartSec=5
+# give evidence writes time to finish on stop
+TimeoutStopSec=30
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/vg360 /opt/vg360
+SupplementaryGroups=video
+
+[Install]
+WantedBy=multi-user.target
