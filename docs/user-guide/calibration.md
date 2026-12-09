@@ -2,12 +2,15 @@
 
 Rules that use the deck need every camera calibrated. That covers distances ("within 4 m of a forklift",
 "within 1 m of an edge"), drop zones under a crane and falls. `vg360-calib` is the Rust port of the
-rig-calibration notebook (`notebooks/vg360_rig_calibration.ipynb`). It calibrates the cameras from a few
-snapshots, AprilTags and the GA drawing. The console then puts each calibration through a lifecycle: an
+rig-calibration notebook (`notebooks/vg360_rig_calibration.ipynb`), built into `vg360-server`. It
+calibrates the cameras from a few snapshots, AprilTags and the GA drawing: an engineer presses
+**Calibrate now** on the console's Calibration page, or runs `vg360-server calibrate` offline. The console then puts each calibration through a lifecycle: an
 engineer must confirm it before it is trusted, and it becomes invalid when the camera moves.
 
 - [What you need](#what-you-need)
 - [Run the calibration](#run-the-calibration)
+  - [In the console](#in-the-console)
+  - [Offline](#offline)
 - [What comes out](#what-comes-out)
 - [Use it on the site](#use-it-on-the-site)
 - [Confirm in the console](#confirm-in-the-console)
@@ -16,14 +19,15 @@ engineer must confirm it before it is trusted, and it becomes invalid when the c
 
 ## What you need
 
-- **Snapshots**: about 9 gray or colour frames per camera, a few seconds apart, in one folder per camera.
-  The folder is named after the camera's `camera_id` in the GA JSON. People and vehicles drop out of the
-  temporal median.
+- **Snapshots**: about 9 gray or colour frames per camera, a few seconds apart. In the console they are
+  taken from the live cameras; offline, put them in one folder per camera, named after the camera's
+  `camera_id` in the GA JSON. People and vehicles drop out of the temporal median.
 - **AprilTags** (family tag36h11, matte rigid print) of known edge length:
   - size each tag so it is **≥ 30 px across** in the image, for example about 0.45 m at 10 m or 0.75 m at
     20 m for an 880 px lens;
   - at least one tag must lie **flat** on the deck, because it defines the deck plane and the plan origin;
-  - cameras that overlap should share **≥ 2** tags;
+  - cameras that overlap should share **≥ 2** tags, and every camera must be linked to the others through
+    shared tags (a camera that shares none is left **not calibrated**, and the run says which);
   - upright tags on handrails or equipment faces also link the cameras.
 - **The GA JSON** (`vg360.ga-deck/v1`): deck outline, deck lines, equipment footprints with heights,
   camera mast marks (`camera_mounts[].mast_du`, image size), and the `apriltags` list (`id`, `size_m`,
@@ -33,8 +37,45 @@ engineer must confirm it before it is trusted, and it becomes invalid when the c
 
 ## Run the calibration
 
+### In the console
+
+With `[calibration] ga = "ga_deck.json"` in `site.toml` (see [Use it on the site](#use-it-on-the-site)),
+lay out the tags, keep the cameras still, and press **Calibrate now** on the **Calibration** page
+(engineers and admins). The server then:
+
+1. takes `snapshots` frames (default 9) from the own stream of every camera with `calibration = "<id>"`, `snapshot_every_s`
+   apart (default 2 s). The page shows the count per camera and refreshes itself; **Cancel** stops it;
+2. scales the snapshots back to each camera's native size from the GA (`camera_mounts[].image_size`) if the
+   decoder resizes the stream (`[decode]`);
+3. calibrates all cameras together in a background thread (lens estimate included). Detection keeps
+   running;
+4. moves the previous results and the snapshots to `<dir>/history/<time>/`, writes the new results, and
+   adopts them. Each camera whose record, reference or overlay changed is **PROPOSED by the engineer who
+   pressed Calibrate now**, so another engineer must confirm it; its guard reference is re-captured. A
+   camera the run could not place (no tag linked it to the others) is dropped from calibration: it shows
+   **NOT CALIBRATED** and its geometric alerts are recorded but not sounded.
+
+Before the first run, the cameras show NOT CALIBRATED. (Without `ga`, the server expects vg360-calib's
+output in `dir`, and a missing `twin_cameras.json` or record is an error at start, as before.)
+
+If the run fails (for example no camera is linked to another through a shared tag), the current
+calibration stays as it was and the snapshots are kept in `history/` so the run can be repeated offline.
+
+A run survives a restart of the server: the run (`<dir>/run.json`) and each snapshot as it is taken
+(`<dir>/pending/<camera>/`) are on disk. After a restart the page says "resumed after a restart", the
+snapshots already taken are kept, and the run takes the rest and calibrates; a run that was calibrating
+starts its calibration again.
+
+![A calibration run in the console](img/14-calibration-run.jpg)
+
+*A run from the console. CAM-01 shared no tag with the other two cameras in this run, so it stays
+"not calibrated"; CAM-02 and CAM-03 are proposed and await confirmation.*
+
+### Offline
+
 ```bash
-vg360-calib calibrate --ga ga_deck.json --frames snapshots/ --out calib/
+vg360-server calibrate --ga ga_deck.json --frames snapshots/ --out calib/
+# the same as: vg360-calib calibrate ...   (options: --no-ga-refine, --min-person-px 48, --lens lens.json, --no-lens-estimate)
 ```
 
 ```
@@ -54,8 +95,8 @@ Per camera, the run goes through these steps:
 
 For the whole site:
 
-5. **Hold out** about 25 % of the flat tags as checkpoints.
-6. **Chain** single-tag poses (IPPE) from the reference tag.
+5. **Hold out** about 25 % of the flat tags as checkpoints, never a tag that links a camera to the others.
+6. **Chain** single-tag poses (IPPE) from the reference tag: the flat tag that links the most cameras.
 7. **Joint bundle adjustment** of all camera poses, focal lengths and tag poses: soft-L1 Levenberg–Marquardt
    with the vanishing-point priors.
 8. **Align the GA drawing**: scale, rotation and translation for the whole site, fitted by orientation-aware
@@ -161,7 +202,10 @@ so you can check that the deck edges are straight. `--curve` also prints the sco
 
 ```toml
 [calibration]
-dir = "calib"                          # vg360-calib's output (paths are relative to site.toml)
+dir = "calib"                          # calibration results (vg360-calib's output, or written by Calibrate now); relative to site.toml
+ga = "ga_deck.json"                    # the GA drawing: enables Calibrate now in the console
+snapshots = 9                          # frames per camera for Calibrate now (≥ 3)
+snapshot_every_s = 2.0                 # seconds between them
 tamper_model = "calib/tamper_model.json"   # optional: the notebook's SAM-trained tamper classifier
 every_s = 1.0                          # tamper check interval per camera
 tol_m = 0.10                           # deck shift that invalidates a calibration
@@ -183,7 +227,8 @@ calibration cannot be confirmed.
 
 ## Confirm in the console
 
-**Calibration** (in the console's top bar) lists every calibrated camera: its overlay, focal length,
+**Calibration** (in the console's top bar) shows the latest calibration run and the **Calibrate now**
+button, then lists every camera (those without a calibration as **NOT CALIBRATED**): its overlay, focal length,
 position, tags and RMS, GA match, checkpoints, coverage, who proposed and who confirmed it, and the latest
 tamper check. Under them is the deck coverage plan.
 
@@ -191,7 +236,8 @@ tamper check. Under them is the deck coverage plan.
 
 The lifecycle follows the Lean model in `proofs/Calibration.lean`:
 
-- A new `twin_cameras.json` is **proposed** automatically (by `vg360-calib`). Its geometric alerts, from
+- A new `twin_cameras.json` is **proposed** automatically: by the engineer who ran **Calibrate now**, or by
+  `vg360-calib` when the file was written offline and picked up at start-up. Its geometric alerts, from
   rules with a zone or a distance, are recorded but **not sounded** until an engineer confirms it.
 - An **engineer** opens the overlay, checks that the green GA lines lie on the deck's real lines, and presses
   **Confirm calibration**. The confirmer cannot be the person who proposed it (four eyes). The
@@ -206,7 +252,7 @@ The lifecycle follows the Lean model in `proofs/Calibration.lean`:
 - If the camera moves (see below), the calibration becomes **INVALID**: its geometric alerts are suppressed
   again (Lean `no_zone_alert_when_invalid`), and a pending proposal is voided
   (`invalid_observation_voids_proposal`). Only a new proposal followed by a confirmation clears it
-  (`only_confirm_clears_invalid`). Re-run `vg360-calib` (or put the camera back), then press
+  (`only_confirm_clears_invalid`). Press **Calibrate now** again (or put the camera back), then press
   **Propose again** and have another engineer confirm.
 - **Propose again** re-reads the camera's record, camera model, reference image and overlay from
   `[calibration] dir` (no restart needed after a re-run of `vg360-calib`). If the calibration changed, its

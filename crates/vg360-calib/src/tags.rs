@@ -252,6 +252,26 @@ fn quad_area(q: &[V2; 4]) -> f64 {
     a.abs() / 2.0
 }
 
+/// How many cameras the camera/tag graph links to tag `from`, ignoring the tags in `without`.
+pub fn linked_cameras(obs: &Obs, from: u32, without: &[u32]) -> usize {
+    let mut tags = std::collections::BTreeSet::from([from]);
+    let mut cams = std::collections::BTreeSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (cid, o) in obs {
+            if !cams.contains(cid) && o.keys().any(|t| tags.contains(t)) {
+                cams.insert(cid.clone());
+                for t in o.keys().filter(|t| !without.contains(t)) {
+                    tags.insert(*t);
+                }
+                changed = true;
+            }
+        }
+    }
+    cams.len()
+}
+
 /// Chain single-tag PnP through the camera/tag graph from the reference tag.
 pub fn init_from_tags(
     obs: &Obs,
@@ -264,7 +284,9 @@ pub fn init_from_tags(
         v.dedup();
         v
     };
-    let r#ref = *flat_seen.first().ok_or("no flat tag seen by any camera: lay at least one tag on the deck")?;
+    // reference: the flat tag that links the most cameras (lowest id on a tie, as in the notebook)
+    let first = *flat_seen.first().ok_or("no flat tag seen by any camera: lay at least one tag on the deck")?;
+    let r#ref = flat_seen.iter().copied().max_by_key(|t| (linked_cameras(obs, *t, &[]), std::cmp::Reverse(*t))).unwrap_or(first);
     let mut tags = BTreeMap::from([(r#ref, TagPose { c: V3::zeros(), yaw: 0.0 })]);
     let mut cams: BTreeMap<String, Cam> = BTreeMap::new();
     let mut changed = true;
@@ -564,12 +586,15 @@ pub fn tag_quality_gate(
         .collect()
 }
 
-/// Hold out ~25 % of the flat tags (not the reference), keeping ≥ 2 fitted tags per camera.
+/// Hold out ~25 % of the flat tags (not the reference), keeping ≥ 2 fitted tags per camera and never a tag
+/// whose removal would unlink a camera from the reference.
 pub fn choose_holdout(obs: &Obs, meta: &BTreeMap<u32, TagMeta>, frac: f64, seed: u64) -> Vec<u32> {
     let mut flat: Vec<u32> = obs.values().flat_map(|o| o.keys().copied()).filter(|t| meta[t].mount == Mount::Flat).collect();
     flat.sort();
     flat.dedup();
-    let Some(&r#ref) = flat.first() else { return vec![] };
+    let Some(&first) = flat.first() else { return vec![] };
+    let r#ref = flat.iter().copied().max_by_key(|t| (linked_cameras(obs, *t, &[]), std::cmp::Reverse(*t))).unwrap_or(first);
+    let linked = linked_cameras(obs, r#ref, &[]);
     let mut cand: Vec<u32> = flat.iter().copied().filter(|t| *t != r#ref).collect();
     Rng::new(seed).shuffle(&mut cand);
     let target = ((frac * flat.len() as f64).round() as usize).max(1);
@@ -578,7 +603,11 @@ pub fn choose_holdout(obs: &Obs, meta: &BTreeMap<u32, TagMeta>, frac: f64, seed:
         if hold.len() >= target {
             break;
         }
-        if obs.values().filter(|o| o.contains_key(&t)).all(|o| o.keys().filter(|u| !hold.contains(*u) && **u != t).count() >= 2) {
+        let mut h2 = hold.clone();
+        h2.push(t);
+        if obs.values().filter(|o| o.contains_key(&t)).all(|o| o.keys().filter(|u| !hold.contains(*u) && **u != t).count() >= 2)
+            && linked_cameras(obs, r#ref, &h2) == linked
+        {
             hold.push(t);
         }
     }
@@ -619,6 +648,28 @@ mod tests {
         let ci = CamInfo::from_vp(&v, size);
         assert_eq!(ci.hdirs.len(), 1);
         assert!((ci.hdirs[0].support - 0.3).abs() < 1e-12);
+    }
+
+    #[test]
+    fn reference_and_holdout_keep_cameras_linked() {
+        let q = [V2::zeros(); 4];
+        let obs: Obs = [("A", vec![2, 101, 103]), ("B", vec![3, 5, 100]), ("C", vec![3, 5, 100, 102, 105])]
+            .into_iter()
+            .map(|(c, t)| (c.to_string(), t.into_iter().map(|t| (t, q)).collect()))
+            .collect();
+        let meta: BTreeMap<u32, TagMeta> =
+            [2, 3, 5, 100, 101, 102, 103, 105].into_iter().map(|t| (t, TagMeta { size: 0.5, mount: Mount::Flat })).collect();
+        assert_eq!(linked_cameras(&obs, 2, &[]), 1);
+        assert_eq!(linked_cameras(&obs, 3, &[]), 2);
+        assert_eq!(linked_cameras(&obs, 3, &[5, 100]), 2, "3 is seen by both");
+        assert_eq!(linked_cameras(&obs, 5, &[3, 100]), 2);
+        assert_eq!(linked_cameras(&obs, 102, &[3, 5, 100]), 1);
+        for seed in 0..20 {
+            let h = choose_holdout(&obs, &meta, 0.5, seed);
+            assert!(!h.contains(&3), "never the reference");
+            let r = 3;
+            assert_eq!(linked_cameras(&obs, r, &h), 2, "seed {seed}: holdout {h:?} unlinks a camera");
+        }
     }
 
     #[test]

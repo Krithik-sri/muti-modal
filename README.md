@@ -351,8 +351,13 @@ where its tamper classifier is trained with SAM and scored by MCC. `crates/vg360
 parts to Rust:
 
 ```bash
-vg360-calib calibrate --ga ga_deck.json --frames snapshots/ --out calib/   # twin_cameras.json, overlays, coverage
+vg360-server calibrate --ga ga_deck.json --frames snapshots/ --out calib/   # twin_cameras.json, overlays, coverage
 ```
+
+The same pipeline runs inside the server: with `[calibration] ga = "ga_deck.json"`, an engineer presses
+**Calibrate now** on the console's Calibration page; the server takes snapshots from the live cameras,
+calibrates in a background thread, keeps the previous results in `history/`, and hot-reloads the new ones
+as proposals by that engineer (another engineer confirms).
 
 The run covers the temporal median, LSD lines, vanishing points (focal length, up, deck axes), AprilTag
 detection, IPPE and a joint bundle adjustment with VP priors, held-out tag checkpoints and a quality gate.
