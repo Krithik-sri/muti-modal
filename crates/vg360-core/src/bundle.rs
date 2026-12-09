@@ -129,6 +129,7 @@ impl Bundle {
             p.validate()?;
         }
         b.dir = dir.to_path_buf();
+        check_cadence(&b.camera, &b.frame)?;
         Ok(b)
     }
     pub fn path(&self, rel: &str) -> PathBuf {
@@ -159,6 +160,26 @@ impl Bundle {
     }
 }
 
+/// The camera pipeline's cadences, as the notebook's camera loop uses them: a zero divides by zero, and the
+/// PPE refresh (`k % ppe_every == 3`) and tile pass (`k % tile_every == 2`) never come round for smaller
+/// values, which would leave PPE stuck at its first look and fire/smoke tiles scanned only once.
+pub fn check_cadence(c: &CameraCfg, frame: &FrameCfg) -> Result<(), String> {
+    let rules: [(&str, u64, u64); 6] = [
+        ("camera.full_every", c.full_every, 1),
+        ("camera.ppe_every", c.ppe_every, 4),
+        ("camera.tile_every", c.tile_every, 3),
+        ("camera.tile_full_every", c.tile_full_every, 1),
+        ("camera.motion_tile", c.motion_tile as u64, 1),
+        ("frame.tile_full_every", frame.tile_full_every, 1),
+    ];
+    for (name, v, min) in rules {
+        if v < min {
+            return Err(format!("bundle.json: {name} = {v} must be at least {min}"));
+        }
+    }
+    Ok(())
+}
+
 pub fn zones(z: &[ZoneSpec]) -> Result<Vec<Zone>, String> {
     z.iter().map(|z| Zone::new(&z.id, &z.noun, &z.poly)).collect()
 }
@@ -168,4 +189,49 @@ pub fn canvas_zone(w: usize, h: usize) -> Zone {
     let (w, h) = (w as f64, h as f64);
     let (x1, y1, x2, y2) = ((0.55 * w) as i64, (0.35 * h) as i64, (0.97 * w) as i64, (0.97 * h) as i64);
     Zone::new("Deck-East", "restricted-area", &[(x1, y1), (x2, y1), (x2, y2), (x1, y2)]).expect("canvas zone")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn notebook_cfg() -> (CameraCfg, FrameCfg) {
+        // the notebook's CCFG / MCFG (vg360_train_export.py)
+        let c = CameraCfg {
+            motion_tile: 32,
+            motion_thr: 0.02,
+            full_every: 10,
+            overlap: 48,
+            look_every: 1,
+            hold: 10,
+            regions_most: 10,
+            regions_margin: 0.5,
+            regions_full_share: 0.5,
+            ppe_every: 5,
+            tile_every: 5,
+            tile_full_every: 25,
+            zones: vec![],
+        };
+        (c, FrameCfg { tile_gate: true, tile_motion_thr: 0.03, tile_full_every: 10 })
+    }
+
+    #[test]
+    fn cadences_that_never_come_round_are_refused() {
+        let (c, f) = notebook_cfg();
+        assert!(check_cadence(&c, &f).is_ok(), "the notebook's own cadences");
+        for (edit, field) in [
+            (Box::new(|c: &mut CameraCfg| c.full_every = 0) as Box<dyn Fn(&mut CameraCfg)>, "camera.full_every"),
+            (Box::new(|c: &mut CameraCfg| c.ppe_every = 3), "camera.ppe_every"),
+            (Box::new(|c: &mut CameraCfg| c.tile_every = 2), "camera.tile_every"),
+            (Box::new(|c: &mut CameraCfg| c.tile_full_every = 0), "camera.tile_full_every"),
+            (Box::new(|c: &mut CameraCfg| c.motion_tile = 0), "camera.motion_tile"),
+        ] {
+            let mut c2 = c.clone();
+            edit(&mut c2);
+            let e = check_cadence(&c2, &f).unwrap_err();
+            assert!(e.contains(field), "{field}: {e}");
+        }
+        let f0 = FrameCfg { tile_full_every: 0, ..f };
+        assert!(check_cadence(&c, &f0).unwrap_err().contains("frame.tile_full_every"));
+    }
 }

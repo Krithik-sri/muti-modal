@@ -70,11 +70,11 @@ impl Default for Live {
 
 impl Live {
     pub fn is_running(&self) -> bool {
-        !self.cams.read().unwrap().is_empty()
+        !crate::rd(&self.cams).is_empty()
     }
 
     pub fn register(&self, camera: &str, source: &str) {
-        self.cams.write().unwrap().entry(camera.to_string()).or_insert(CamLive {
+        crate::wr(&self.cams).entry(camera.to_string()).or_insert(CamLive {
             source: source.to_string(),
             summary: None,
             jpeg: None,
@@ -88,25 +88,25 @@ impl Live {
     }
 
     pub fn snapshot(&self) -> Value {
-        let cams = self.cams.read().unwrap();
-        let sig = self.signals.read().unwrap();
+        let cams = crate::rd(&self.cams);
+        let sig = crate::rd(&self.signals);
         json!({
             "cameras": cams.iter().map(|(id, c)| json!({"id": id, "label": c.source, "source": c.source, "frames": c.frames,
                 "w": c.size.0, "h": c.size.1, "fisheye": false, "fps": c.fps, "error": c.error, "latest": c.summary})).collect::<Vec<_>>(),
-            "alerts": self.alerts.read().unwrap().iter().cloned().collect::<Vec<_>>(),
+            "alerts": crate::rd(&self.alerts).iter().cloned().collect::<Vec<_>>(),
             "signals": {"suspended_load": sig.suspended_load, "active": sig.active},
         })
     }
 
     pub fn set_error(&self, camera: &str, e: &str) {
-        if let Some(c) = self.cams.write().unwrap().get_mut(camera) {
+        if let Some(c) = crate::wr(&self.cams).get_mut(camera) {
             c.error = Some(e.to_string());
         }
     }
 
     /// One analysed frame (the engine's result as JSON, the frame it was computed on).
     pub fn frame(&self, camera: &str, v: &Value, rgb: &Rgb) {
-        let mut cams = self.cams.write().unwrap();
+        let mut cams = crate::wr(&self.cams);
         let c = cams.entry(camera.to_string()).or_insert(CamLive {
             source: "pushed over /v1/chat/completions".into(),
             summary: None,
@@ -138,7 +138,7 @@ impl Live {
 
     pub fn alert(&self, a: Value) {
         {
-            let mut al = self.alerts.write().unwrap();
+            let mut al = crate::wr(&self.alerts);
             al.push_back(a.clone());
             while al.len() > 200 {
                 al.pop_front();
@@ -148,7 +148,7 @@ impl Live {
     }
 
     pub fn set_signals(&self, s: Signals) {
-        *self.signals.write().unwrap() = s.clone();
+        *crate::wr(&self.signals) = s.clone();
         let _ = self.tx.send(("signals".into(), serde_json::to_string(&s).unwrap()));
     }
 }

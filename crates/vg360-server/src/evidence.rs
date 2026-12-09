@@ -64,7 +64,7 @@ impl Evidence {
 
     fn send(&self, j: Job) {
         if let Some(tx) = &self.tx {
-            let _ = tx.lock().unwrap().send(j);
+            let _ = crate::lk(tx).send(j);
         }
     }
 
@@ -93,7 +93,7 @@ impl Evidence {
         let alert = json!({"rule": event["rule"], "alert": event["alert"], "lsr": event["lsr"], "severity": event["severity"],
                            "proof": event["proof"], "armed": armed});
         {
-            let mut l = self.log.lock().unwrap();
+            let mut l = crate::lk(&self.log);
             l.push(json!({"incident": id, "hazard": hazard, "alert": alert}));
             let n = l.len();
             if n > 500 {

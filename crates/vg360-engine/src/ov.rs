@@ -9,6 +9,9 @@ fn ov<E: std::fmt::Display>(e: E) -> String {
     format!("OpenVINO: {e}")
 }
 
+/// The most samples sent to OpenVINO in one inference request (see [`OvModel::infer`]).
+pub const MAX_BATCH: usize = 64;
+
 pub struct OvModel {
     request: InferRequest,
     _compiled: openvino::CompiledModel,
@@ -42,11 +45,26 @@ impl OvModel {
     }
 
     /// `x`: `n` inputs, NCHW, f32. Returns the first output, flattened (n x per-sample).
+    ///
+    /// Runs in batches of at most [`MAX_BATCH`]: OpenVINO sizes every layer's activations for the whole
+    /// batch, so one batch of all of a large frame's fire/smoke tiles (1395 at 1440x992: 411 MB in one
+    /// layer) or of a crowded scene's PPE crops could fail to allocate and abort the process. The samples
+    /// are independent, so the outputs are the same as one batch.
     pub fn infer(&mut self, x: &[f32], n: usize) -> Result<Vec<f32>> {
         let (c, h, w) = self.chw;
-        if x.len() != n * c * h * w {
+        let per = c * h * w;
+        if x.len() != n * per {
             return Err(format!("input has {} floats, expected {n} x {c} x {h} x {w}", x.len()));
         }
+        let mut out = Vec::new();
+        for chunk in x.chunks(MAX_BATCH * per.max(1)) {
+            out.extend(self.infer_batch(chunk, chunk.len() / per.max(1))?);
+        }
+        Ok(out)
+    }
+
+    fn infer_batch(&mut self, x: &[f32], n: usize) -> Result<Vec<f32>> {
+        let (c, h, w) = self.chw;
         if n == 0 {
             return Ok(Vec::new());
         }

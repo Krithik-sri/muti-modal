@@ -466,89 +466,121 @@ pub fn run(cfg: &SiteCfg, cams: Vec<Camera>, app: crate::AppRef) -> Result<std::
     std::thread::Builder::new()
         .name("vg360 cameras".into())
         .spawn(move || {
-            let mut last: Vec<Option<Instant>> = vec![None; sources.len()];
-            // when each camera last gave the engine a frame, and whether its current silence was reported
-            let mut fed: Vec<Option<Instant>> = vec![None; sources.len()];
-            let mut stalled: Vec<bool> = vec![false; sources.len()];
-            // a slow configured rate must not read as a stall
-            let stall_after = Duration::from_secs_f64(STALL_S.max(3.0 * period.as_secs_f64()));
-            let mut warned: HashSet<String> = HashSet::new();
-            let mut recent: BTreeMap<String, std::collections::VecDeque<Value>> = BTreeMap::new();
-            let mut rung = 0;
+            // supervised: a panic in one frame must not end the cameras for good (alerts would stop silently
+            // while the console still answers); the loop restarts with fresh bookkeeping and the panic is evidence
+            let mut restarts = 0u32;
             loop {
-                rung = bell.wait(rung, Duration::from_millis(500));
-                for (i, s) in sources.iter().enumerate() {
-                    let name = s.camera.name.clone();
-                    let health = json!({"state": s.health.state().as_str(), "frame_age_s": s.health.frame_age(),
-                                        "last_error": s.health.last_error()});
-                    let due = last[i].is_none_or(|t| t.elapsed() >= period);
-                    let frame = if due { s.take() } else { None };
-                    let Some(f) = frame else {
-                        // no frame for longer than STALL_S: the guard reports VIEW LOST at once and analytics
-                        // stay suspended until it confirms the view again (once per stall)
-                        if !stalled[i] && fed[i].is_some_and(|t| t.elapsed() > stall_after) {
-                            stalled[i] = true;
-                            let t = crate::now();
-                            if app.engine.lock().unwrap().camera.stream_stalled(&name, t) {
-                                app.evidence.camera_event(&name, "stream-stalled", json!({"t": t, "no_frame_s": STALL_S}));
-                            }
-                            eprintln!("{}: no frame for {STALL_S} s: stream stalled", s.camera.label());
-                        }
-                        app.status
-                            .lock()
-                            .unwrap()
-                            .entry(name)
-                            .or_insert_with(|| json!({}))
-                            .as_object_mut()
-                            .unwrap()
-                            .insert("health".into(), health);
-                        continue;
-                    };
-                    last[i] = Some(Instant::now());
-                    let Some(rgb) = f.rgb else {
-                        if warned.insert(name.clone()) {
-                            eprintln!("{}: the stream gave no colour frames", s.camera.label());
-                        }
-                        continue;
-                    };
-                    fed[i] = Some(Instant::now());
-                    stalled[i] = false;
-                    let t = crate::now();
-                    let entry = match crate::process(
-                        &app,
-                        &Rgb { w: f.width, h: f.height, data: rgb },
-                        &name,
-                        t,
-                        crate::FrameSource::Stream,
-                    ) {
-                        Ok(v) => {
-                            let r = recent.entry(name.clone()).or_default();
-                            for e in v["runtime_events"].as_array().into_iter().flatten() {
-                                r.push_back(e.clone());
-                                if r.len() > 20 {
-                                    r.pop_front();
-                                }
-                                let line = json!({"camera": name, "event": e});
-                                eprintln!("{line}");
-                                if let Some(j) = jsonl.as_mut() {
-                                    let _ = writeln!(j, "{line}");
-                                }
-                            }
-                            json!({"health": health, "t": t, "width": f.width, "height": f.height,
-                                   "tracks": v["tracks"].as_array().map(|a| a.len()), "alerts": v["alerts"], "held": v["held"],
-                                   "guard": v["guard"], "recent_events": r, "timing_ms": v["timing"]})
-                        }
-                        Err(e) => {
-                            app.live.set_error(&name, &e);
-                            if warned.insert(format!("{name}:{e}")) {
-                                eprintln!("{}: {e}", s.camera.label());
-                            }
-                            json!({"health": health, "error": e})
-                        }
-                    };
-                    app.status.lock().unwrap().insert(name, entry);
-                }
+                let msg = match crate::catch_panic(|| camera_loop(&sources, &bell, period, &app, &mut jsonl)) {
+                    Err(m) => m,
+                    Ok(()) => "camera loop returned".into(),
+                };
+                restarts += 1;
+                eprintln!("camera loop stopped ({msg}); restarting ({restarts})");
+                app.evidence.camera_event(
+                    "site",
+                    "camera-loop-restarted",
+                    json!({"t": crate::now(), "reason": msg, "restarts": restarts}),
+                );
+                std::thread::sleep(Duration::from_secs(1));
             }
         })
         .map_err(|e| e.to_string())
+}
+
+/// The camera loop: every camera's newest frame through the engine at `period`; returns only by panicking.
+fn camera_loop(sources: &[Source], bell: &Arc<Bell>, period: Duration, app: &crate::AppRef, jsonl: &mut Option<std::fs::File>) {
+    let started = Instant::now();
+    let mut last: Vec<Option<Instant>> = vec![None; sources.len()];
+    // when each camera last gave the engine a frame, and whether its current silence was reported
+    let mut fed: Vec<Option<Instant>> = vec![None; sources.len()];
+    let mut stalled: Vec<bool> = vec![false; sources.len()];
+    // a slow configured rate must not read as a stall
+    let stall_after = Duration::from_secs_f64(STALL_S.max(3.0 * period.as_secs_f64()));
+    let mut warned: HashSet<String> = HashSet::new();
+    let mut recent: BTreeMap<String, std::collections::VecDeque<Value>> = BTreeMap::new();
+    let mut rung = 0;
+    loop {
+        rung = bell.wait(rung, Duration::from_millis(500));
+        for (i, s) in sources.iter().enumerate() {
+            let name = s.camera.name.clone();
+            let health = json!({"state": s.health.state().as_str(), "frame_age_s": s.health.frame_age(),
+                            "last_error": s.health.last_error()});
+            let due = last[i].is_none_or(|t| t.elapsed() >= period);
+            let frame = if due { s.take() } else { None };
+            let Some(f) = frame else {
+                // no frame for longer than STALL_S: the guard reports VIEW LOST at once and analytics stay
+                // suspended until it confirms the view again (once per stall). Counted from the loop's start for a
+                // camera that never gave a frame: one down from the start is stalled too (it has no guard yet, so
+                // the event is written regardless)
+                if !stalled[i] && fed[i].unwrap_or(started).elapsed() > stall_after {
+                    stalled[i] = true;
+                    let t = crate::now();
+                    let guard = crate::lk(&app.engine).camera.stream_stalled(&name, t);
+                    // never fed: either no frame at all since start, or frames that are never in colour
+                    let never = fed[i].is_none() && last[i].is_none();
+                    let no_colour = fed[i].is_none() && last[i].is_some();
+                    app.evidence.camera_event(
+                        &name,
+                        "stream-stalled",
+                        json!({"t": t, "no_frame_s": stall_after.as_secs_f64(), "never_connected": never,
+                               "no_colour": no_colour, "guard": guard}),
+                    );
+                    let why = if never {
+                        "no frame since start"
+                    } else if no_colour {
+                        "no colour frame since start"
+                    } else {
+                        "no frame"
+                    };
+                    app.live.set_error(&name, &format!("stream stalled: {why} for {:.0} s", stall_after.as_secs_f64()));
+                    eprintln!("{}: {why} for {:.0} s: stream stalled", s.camera.label(), stall_after.as_secs_f64());
+                }
+                crate::lk(&app.status)
+                    .entry(name)
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("health".into(), health);
+                continue;
+            };
+            last[i] = Some(Instant::now());
+            let Some(rgb) = f.rgb else {
+                if warned.insert(name.clone()) {
+                    eprintln!("{}: the stream gave no colour frames", s.camera.label());
+                }
+                continue;
+            };
+            fed[i] = Some(Instant::now());
+            stalled[i] = false;
+            let t = crate::now();
+            let entry =
+                match crate::process(app, &Rgb { w: f.width, h: f.height, data: rgb }, &name, t, crate::FrameSource::Stream) {
+                    Ok(v) => {
+                        let r = recent.entry(name.clone()).or_default();
+                        for e in v["runtime_events"].as_array().into_iter().flatten() {
+                            r.push_back(e.clone());
+                            if r.len() > 20 {
+                                r.pop_front();
+                            }
+                            let line = json!({"camera": name, "event": e});
+                            eprintln!("{line}");
+                            if let Some(j) = jsonl.as_mut() {
+                                let _ = writeln!(j, "{line}");
+                            }
+                        }
+                        json!({"health": health, "t": t, "width": f.width, "height": f.height,
+                       "tracks": v["tracks"].as_array().map(|a| a.len()), "alerts": v["alerts"], "held": v["held"],
+                       "guard": v["guard"], "recent_events": r, "timing_ms": v["timing"]})
+                    }
+                    Err(e) => {
+                        app.live.set_error(&name, &e);
+                        if warned.insert(format!("{name}:{e}")) {
+                            eprintln!("{}: {e}", s.camera.label());
+                        }
+                        json!({"health": health, "error": e})
+                    }
+                };
+            crate::lk(&app.status).insert(name, entry);
+        }
+    }
 }

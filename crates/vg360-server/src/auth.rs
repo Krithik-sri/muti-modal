@@ -166,7 +166,7 @@ impl Auth {
     pub fn login(&self, name: &str, pw: &str) -> Result<(String, Identity), String> {
         let Some(users) = &self.users else { return Err("authentication is off".into()) };
         {
-            let f = self.failures.lock().unwrap();
+            let f = crate::lk(&self.failures);
             if let Some((n, t)) = f.get(name) {
                 if *n >= 5 && t.elapsed() < Duration::from_secs(60) {
                     return Err("too many failed logins: try again in a minute".into());
@@ -179,7 +179,7 @@ impl Auth {
         });
         match ok {
             Some(u) => {
-                self.failures.lock().unwrap().remove(name);
+                crate::lk(&self.failures).remove(name);
                 let token = random_token();
                 let who = Identity { name: u.name, roles: u.roles, bearer: false };
                 self.sessions
@@ -189,7 +189,7 @@ impl Auth {
                 Ok((token, who))
             }
             None => {
-                let mut f = self.failures.lock().unwrap();
+                let mut f = crate::lk(&self.failures);
                 let e = f.entry(name.to_string()).or_insert((0, Instant::now()));
                 e.0 += 1;
                 e.1 = Instant::now();
@@ -201,7 +201,7 @@ impl Auth {
     }
 
     pub fn logout(&self, token: &str) {
-        self.sessions.lock().unwrap().remove(token);
+        crate::lk(&self.sessions).remove(token);
     }
 
     /// The caller, from the session cookie or a bearer API key.
@@ -218,7 +218,7 @@ impl Auth {
             });
         }
         let t = cookie?;
-        let mut s = self.sessions.lock().unwrap();
+        let mut s = crate::lk(&self.sessions);
         s.retain(|_, v| v.expires > Instant::now());
         s.get(t).map(|v| v.who.clone())
     }
