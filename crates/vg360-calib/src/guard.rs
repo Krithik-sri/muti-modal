@@ -198,6 +198,90 @@ fn mean(g: &Gray) -> f64 {
     g.d.iter().map(|&v| v as f64).sum::<f64>() / g.d.len() as f64
 }
 
+/// RMS contrast: standard deviation over mean (unchanged by a gain change of the camera or the light;
+/// haze, fog and a film on the window add a veil that lowers it).
+pub fn rms_contrast(g: &Gray) -> f64 {
+    let m = mean(g);
+    let v = g.d.iter().map(|&x| (x as f64 - m).powi(2)).sum::<f64>() / g.d.len() as f64;
+    v.sqrt() / (m + 1.0)
+}
+
+// ---------------------------------------------------------------- lens health (slow degradation)
+
+/// Slow lens degradation: dirt, salt spray, condensation or a fogged housing window. The tamper classes
+/// catch sudden changes (DEFOCUSED: sharpness below 0.35 of the reference at once); a lens that dims
+/// over days never trips them. Every check adds the frame's sharpness and RMS contrast relative to the
+/// calibration reference; over a long window (median, so passing people, vehicles and short lighting
+/// changes do not count) a sustained drop is reported: WARN below `warn`, DEGRADED below `degraded`.
+/// DEGRADED feeds the lifecycle as a DEGRADED observation (zone alerts still sound, Lean
+/// `mayEmitZoneAlert`; the camera is flagged until it is cleaned and its calibration re-confirmed).
+#[derive(Clone, Debug)]
+pub struct LensHealth {
+    pub window: usize,
+    pub min_samples: usize,
+    pub warn: f64,
+    pub degraded: f64,
+    hist: std::collections::VecDeque<(f64, f64)>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct LensReport {
+    /// median sharpness / reference over the window
+    pub sharpness: f64,
+    /// median RMS contrast / reference over the window
+    pub contrast: f64,
+    pub samples: usize,
+    /// OK | WARN | DEGRADED | LEARNING (too few samples yet)
+    pub status: String,
+}
+
+impl Default for LensHealth {
+    fn default() -> Self {
+        LensHealth { window: 600, min_samples: 60, warn: 0.75, degraded: 0.55, hist: Default::default() }
+    }
+}
+
+impl LensHealth {
+    pub fn push(&mut self, sharp_ratio: f64, contrast_ratio: f64) -> LensReport {
+        if sharp_ratio.is_finite() && contrast_ratio.is_finite() {
+            self.hist.push_back((sharp_ratio, contrast_ratio));
+            while self.hist.len() > self.window {
+                self.hist.pop_front();
+            }
+        }
+        let med = |k: usize| {
+            let mut v: Vec<f64> = self.hist.iter().map(|x| if k == 0 { x.0 } else { x.1 }).collect();
+            v.sort_by(|a, b| a.total_cmp(b));
+            if v.is_empty() {
+                1.0
+            } else {
+                v[v.len() / 2]
+            }
+        };
+        let (sh, co) = (med(0), med(1));
+        let worst = sh.min(co);
+        let status = if self.hist.len() < self.min_samples {
+            "LEARNING"
+        } else if worst < self.degraded {
+            "DEGRADED"
+        } else if worst < self.warn {
+            "WARN"
+        } else {
+            "OK"
+        };
+        LensReport {
+            sharpness: crate::coverage::round(sh, 3),
+            contrast: crate::coverage::round(co, 3),
+            samples: self.hist.len(),
+            status: status.into(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.hist.clear();
+    }
+}
+
 /// The calibration reference the guard compares against (640 × 360).
 pub struct Reference {
     pub img: Gray,
@@ -206,6 +290,8 @@ pub struct Reference {
     pub sharp: f64,
     pub flat: f64,
     pub mean: f64,
+    /// RMS contrast (standard deviation / mean)
+    pub contrast: f64,
 }
 
 fn detector() -> vg360_vision::features::Detector {
@@ -221,6 +307,7 @@ impl Reference {
             sharp: lap_sharp(&img),
             flat: flat_frac(&img),
             mean: mean(&img),
+            contrast: rms_contrast(&img),
             img,
         }
     }
@@ -461,6 +548,11 @@ pub struct Check {
     pub alarm: bool,
     pub alarm_class: String,
     pub observation: CalState,
+    /// this frame's sharpness and RMS contrast relative to the reference
+    pub sharpness_ratio: f64,
+    pub contrast_ratio: f64,
+    /// slow lens degradation over the long window
+    pub lens: Option<LensReport>,
 }
 
 pub fn tamper_to_guard(class: &str) -> CalState {
@@ -511,6 +603,7 @@ pub struct TamperMonitor {
     reference: Reference,
     count: u32,
     hist: Vec<String>,
+    pub lens: LensHealth,
 }
 
 impl TamperMonitor {
@@ -533,6 +626,7 @@ impl TamperMonitor {
             reference: Reference::new(reference_full.resize_area(TW, TH)),
             count: 0,
             hist: vec![],
+            lens: LensHealth::default(),
         }
     }
 
@@ -551,6 +645,9 @@ impl TamperMonitor {
             alarm: false,
             alarm_class: "OK".into(),
             observation: CalState::Ok,
+            sharpness_ratio: crate::coverage::round(x[3].exp(), 3),
+            contrast_ratio: crate::coverage::round(rms_contrast(&small) / (self.reference.contrast + 1e-9), 3),
+            lens: None,
         };
         let shift = hm.map(|h640| {
             // 640×360 homography → full-resolution pixels
@@ -592,6 +689,15 @@ impl TamperMonitor {
             "OK".into()
         };
         c.observation = tamper_to_guard(&c.alarm_class);
+        // lens health only from frames that show the calibrated view (a moved or covered camera is the
+        // tamper classes' business, and must not drag the long-window baseline)
+        if !tamper {
+            let r = self.lens.push(c.sharpness_ratio, c.contrast_ratio);
+            if r.status == "DEGRADED" {
+                c.observation = worse(c.observation, CalState::Degraded);
+            }
+            c.lens = Some(r);
+        }
         c
     }
 }
@@ -600,6 +706,82 @@ impl TamperMonitor {
 mod tests {
     use super::*;
     const ALL: [CalState; 3] = [CalState::Ok, CalState::Degraded, CalState::Invalid];
+
+    fn scene(w: usize, h: usize) -> Gray {
+        let mut d = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let v = 60.0 + 50.0 * ((x / 23 + y / 17) % 2) as f64 + 40.0 * ((x as f64 * 0.31).sin() * (y as f64 * 0.17).cos());
+                d[y * w + x] = v.clamp(0.0, 255.0) as u8;
+            }
+        }
+        Gray { w, h, d }
+    }
+
+    #[test]
+    fn lens_health_flags_a_slow_veil_and_blur_but_not_a_gain_change() {
+        let r = scene(TW, TH);
+        let rf = Reference::new(r.clone());
+        let ratios = |g: &Gray| ((lap_sharp(g) / rf.sharp), rms_contrast(g) / rf.contrast);
+        // unchanged view and a 30 % gain change: OK
+        let bright = Gray { d: r.d.iter().map(|&v| ((v as f64) * 1.3).min(255.0) as u8).collect(), ..r.clone() };
+        for g in [&r, &bright] {
+            let mut lh = LensHealth::default();
+            let mut rep = None;
+            for _ in 0..80 {
+                let (s, c) = ratios(g);
+                rep = Some(lh.push(s, c));
+            }
+            assert_eq!(rep.unwrap().status, "OK", "{:?}", ratios(g));
+        }
+        // a veil (fog / film: contrast halved, offset added) and a blur: DEGRADED once enough samples
+        let veil = Gray { d: r.d.iter().map(|&v| (v as f64 * 0.4 + 130.0) as u8).collect(), ..r.clone() };
+        let mut blur = r.clone();
+        for _ in 0..4 {
+            let src = blur.d.clone();
+            for y in 1..TH - 1 {
+                for x in 1..TW - 1 {
+                    let mut a = 0u32;
+                    for dy in 0..3 {
+                        for dx in 0..3 {
+                            a += src[(y + dy - 1) * TW + x + dx - 1] as u32;
+                        }
+                    }
+                    blur.d[y * TW + x] = (a / 9) as u8;
+                }
+            }
+        }
+        for g in [&veil, &blur] {
+            let mut lh = LensHealth::default();
+            let (s, c) = ratios(g);
+            let first = lh.push(s, c);
+            assert_eq!(first.status, "LEARNING");
+            let mut rep = first;
+            for _ in 0..80 {
+                rep = lh.push(s, c);
+            }
+            assert_eq!(rep.status, "DEGRADED", "sharpness {s:.3} contrast {c:.3}");
+        }
+    }
+
+    /// Lean `lens_degraded_keeps_zone_alerts`, `lens_degraded_keeps_pending`, `lens_degraded_is_sticky`.
+    #[test]
+    fn lens_degradation_satisfies_the_lean_theorems() {
+        for st in ALL {
+            for pending in [false, true] {
+                let c = Lifecycle { state: st, pending };
+                let d = c.step(Ev::Observe(CalState::Degraded));
+                if st != CalState::Invalid {
+                    assert!(may_emit_zone_alert(d.state));
+                }
+                assert_eq!(d.pending, pending);
+            }
+        }
+        for pending in [false, true] {
+            let c = Lifecycle { state: CalState::Ok, pending };
+            assert_eq!(c.step(Ev::Observe(CalState::Degraded)).step(Ev::Observe(CalState::Ok)).state, CalState::Degraded);
+        }
+    }
 
     /// The Lean theorems, checked exhaustively on the Rust state machine.
     #[test]

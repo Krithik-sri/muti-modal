@@ -197,9 +197,10 @@ site**. Every camera with `twin_camera = "Cn"` then takes:
 - its **zones**: twin zone rules map to zone nouns (`red` → restricted-area, `height` → height-zone,
   `lift` → drop-zone; change this with `[twin_zone_nouns]`).
 
-Cameras calibrated with `vg360-calib` (see [Camera calibration](calibration.md)) use their measured camera
-model in place of the twin's, under the calibration lifecycle. `[calibration] dir` and `tamper_model` are
-relative to site.toml, like the other paths. The applied twin is saved to `<state>/twin.json` and re-applied at the next start. Each calibration change is
+Cameras calibrated in the console (**Calibrate now** on the Calibration page, with `[calibration] ga` set)
+or offline with `vg360-calib calibrate` / `vg360-server calibrate` (see [Camera calibration](calibration.md))
+use their measured camera model in place of the twin's, under the calibration lifecycle. `[calibration]
+dir`, `ga` and `tamper_model` are relative to site.toml, like the other paths. The applied twin is saved to `<state>/twin.json` and re-applied at the next start. Each calibration change is
 written to the evidence log. FALL needs a deck-calibrated camera, because head height and tilt come from
 the camera model.
 

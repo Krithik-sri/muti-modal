@@ -23,6 +23,7 @@ fn main() {
             )
         })
         .collect();
+    let mut errs: Vec<f64> = vec![];
     for (cid, tc) in truth["cameras"].as_object().unwrap() {
         let fr: Vec<Vec<u8>> =
             (0..9).map(|i| image::open(dir.join(cid).join(format!("frame_{i:02}.png"))).unwrap().to_luma8().into_raw()).collect();
@@ -47,15 +48,30 @@ fn main() {
             if pts.iter().all(|(uv, z)| *z > 0.0 && uv[0] > 0.0 && uv[0] < w as f64 && uv[1] > 0.0 && uv[1] < h as f64) {
                 let side = (pts[0].0 - pts[1].0).norm();
                 match det.get(&id) {
-                    Some(d) => println!(
-                        "  tag {id} side {side:.0}px corner offsets {:?}",
-                        (0..4)
-                            .map(|i| format!("({:+.2},{:+.2})", d[i][0] - pts[i].0[0], d[i][1] - pts[i].0[1]))
-                            .collect::<Vec<_>>()
-                    ),
+                    Some(d) => {
+                        if side >= 10.0 {
+                            errs.extend((0..4).map(|i| (d[i] - pts[i].0).norm()));
+                        }
+                        println!(
+                            "  tag {id} side {side:.0}px corner offsets {:?}",
+                            (0..4)
+                                .map(|i| format!("({:+.2},{:+.2})", d[i][0] - pts[i].0[0], d[i][1] - pts[i].0[1]))
+                                .collect::<Vec<_>>()
+                        )
+                    }
                     None => println!("  tag {id} side {side:.0}px MISSED"),
                 }
             }
         }
+    }
+    errs.sort_by(|a, b| a.total_cmp(b));
+    if !errs.is_empty() {
+        println!(
+            "corner error (tags >= 10 px): n {} median {:.3} p90 {:.3} mean {:.3}",
+            errs.len(),
+            errs[errs.len() / 2],
+            errs[errs.len() * 9 / 10],
+            errs.iter().sum::<f64>() / errs.len() as f64
+        );
     }
 }

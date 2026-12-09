@@ -130,6 +130,25 @@ pub fn plan_svg(model: &Model, twin: &Value, title: &str) -> String {
             f.height_m
         );
     }
+    for z in twin["site"]["zones"].as_array().into_iter().flatten() {
+        let pts: Vec<String> = z["polygon_m"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|q| {
+                let (x, y) = tx(q[0].as_f64().unwrap_or(0.0), q[1].as_f64().unwrap_or(0.0));
+                format!("{x:.1},{y:.1}")
+            })
+            .collect();
+        let _ = write!(
+            s,
+            r##"<polygon points="{}" fill="#fb8c00" fill-opacity="0.18" stroke="#e65100" stroke-width="2" stroke-dasharray="6 3"><title>zone {} {} ({})</title></polygon>"##,
+            pts.join(" "),
+            z["id"].as_str().unwrap_or(""),
+            z["name"].as_str().unwrap_or(""),
+            z["rules"]
+        );
+    }
     for b in twin["site"]["blind_spots"].as_array().into_iter().flatten() {
         let _ = write!(
             s,

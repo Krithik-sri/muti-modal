@@ -2,39 +2,129 @@
 
 Rules that use the deck need every camera calibrated. That covers distances ("within 4 m of a forklift",
 "within 1 m of an edge"), drop zones under a crane and falls. `vg360-calib` is the Rust port of the
-rig-calibration notebook (`notebooks/vg360_rig_calibration.ipynb`). It calibrates the cameras from a few
-snapshots, AprilTags and the GA drawing. The console then puts each calibration through a lifecycle: an
+rig-calibration notebook (`notebooks/vg360_rig_calibration.ipynb`), built into `vg360-server`. It
+calibrates the cameras from a few snapshots, AprilTags and the GA drawing: an engineer presses
+**Calibrate now** on the console's Calibration page, or runs `vg360-server calibrate` offline. The console then puts each calibration through a lifecycle: an
 engineer must confirm it before it is trusted, and it becomes invalid when the camera moves.
 
 - [What you need](#what-you-need)
+- [From a GA sheet to the GA JSON](#from-a-ga-sheet-to-the-ga-json)
 - [Run the calibration](#run-the-calibration)
+  - [In the console](#in-the-console)
+  - [Offline](#offline)
 - [What comes out](#what-comes-out)
 - [Use it on the site](#use-it-on-the-site)
 - [Confirm in the console](#confirm-in-the-console)
+- [Zones and the plan frame](#zones-and-the-plan-frame)
 - [The calibration guard](#the-calibration-guard)
+  - [Lens health](#lens-health)
 - [What is and is not ported](#what-is-and-is-not-ported)
 
 ## What you need
 
-- **Snapshots**: about 9 gray or colour frames per camera, a few seconds apart, in one folder per camera.
-  The folder is named after the camera's `camera_id` in the GA JSON. People and vehicles drop out of the
-  temporal median.
+- **Snapshots**: about 9 gray or colour frames per camera, a few seconds apart. In the console they are
+  taken from the live cameras; offline, put them in one folder per camera, named after the camera's
+  `camera_id` in the GA JSON. People and vehicles drop out of the temporal median.
 - **AprilTags** (family tag36h11, matte rigid print) of known edge length:
   - size each tag so it is **≥ 30 px across** in the image, for example about 0.45 m at 10 m or 0.75 m at
     20 m for an 880 px lens;
   - at least one tag must lie **flat** on the deck, because it defines the deck plane and the plan origin;
-  - cameras that overlap should share **≥ 2** tags;
+  - cameras that overlap should share **≥ 2** tags, and every camera must be linked to the others through
+    shared tags (a camera that shares none is left **not calibrated**, and the run says which);
   - upright tags on handrails or equipment faces also link the cameras.
 - **The GA JSON** (`vg360.ga-deck/v1`): deck outline, deck lines, equipment footprints with heights,
   camera mast marks (`camera_mounts[].mast_du`, image size), and the `apriltags` list (`id`, `size_m`,
-  `mount: flat | upright`). Units are the drawing's own: the scale comes from the tags. The notebook
-  writes an example (`ga_deck_input.json`), and `python tools/calib_synthetic.py DIR` writes one with
-  synthetic frames.
+  `mount: flat | upright`), and optionally `zones` (see [Zones](#zones-and-the-plan-frame)). Units are
+  the drawing's own: the scale comes from the tags. It can be made from the GA sheet itself (next
+  section); the notebook writes an example (`ga_deck_input.json`), and `python tools/calib_synthetic.py
+  DIR` writes one with synthetic frames.
+
+## From a GA sheet to the GA JSON
+
+The GA drawing usually arrives as a PDF or a scan. `vg360-server ga-vectorise` (the Rust port of the
+notebook's vectoriser, `vectorize_ga` + `ga_json_from_drawing`) turns the sheet into the GA JSON:
+
+```bash
+vg360-server ga-vectorise --drawing ga.png --mounts mounts.json --out ga_deck.json --check ga_check.png
+```
+
+- `ga.png`: the sheet as an image (export a PDF page to PNG at about 200 dpi first).
+- `mounts.json`: what the sheet does not show:
+
+  ```json
+  {"site": "RIG-07", "deck": "MAIN-DECK",
+   "camera_mounts": [{"camera_id": "CAM-01", "mast_px": [35.4, 535.7], "image_size": [1280, 720]}],
+   "apriltags": [{"id": 2, "size_m": 0.6, "mount": "flat"}],
+   "zones": [{"id": "RED-1", "rules": ["red"], "polygon_px": [[320, 470], [590, 320], [600, 350], [335, 495]]},
+             {"id": "LIFT-1", "rules": ["lift"], "center_px": [380, 320], "r_px": 60}]}
+  ```
+
+  `mast_px` is each camera's mast marked on the sheet, in sheet pixels (any image viewer shows them);
+  zones are optional and drawn in sheet pixels too.
+- `ga_check.png`: the sheet with what was found drawn on it. Check it before calibrating.
+
+The steps follow the notebook: deskew from the dominant direction of long LSD segments; ink by Otsu
+threshold, specks removed; the deck outline from the biggest ink component, moved onto its line's centre;
+equipment from the enclosed paper regions inside the deck, grown onto their outline's centre; stairs from
+blocks with at least 6 evenly spaced treads. Footprints get a default height of 2.5 m
+(`height_source: default`): edit the JSON where you know better.
+
+![Vectorised GA sheet](img/16-ga-vectorised.jpg)
+
+*The notebook's scanned GA sheet (1.2° skew, blur, noise, JPEG): outline in blue, equipment in green,
+mast marks in red. The pipe rack is drawn across the HPU skid, so both come out in pieces.*
+
+On that sheet (`python tools/calib_synthetic.py DIR --drawing`, then `cargo test -p vg360-calib --test
+drawing`): deskew 1.20° (true 1.2°), deck outline IoU 0.99, the five equipment boxes at IoU 0.89–0.99.
+Calibrating the synthetic frames with the vectorised GA (masts clicked with about 0.6 m error) recovers
+the GA scale to 0.01 % and places every camera within 10 cm of its true position. The notebook's own
+classic path (without its LINEAE network) fails on that sheet.
+
+In the console, `ga` may be the sheet itself: with `ga = "ga.png"` and `ga_mounts = "mounts.json"` the
+sheet is vectorised at each run; `ga_deck_vectorised.json` and `ga_check.png` are written next to the
+results, and the check image is shown on the Calibration page.
 
 ## Run the calibration
 
+### In the console
+
+With `[calibration] ga = "ga_deck.json"` in `site.toml` (see [Use it on the site](#use-it-on-the-site)),
+lay out the tags, keep the cameras still, and press **Calibrate now** on the **Calibration** page
+(engineers and admins). The server then:
+
+1. takes `snapshots` frames (default 9) from the own stream of every camera with `calibration = "<id>"`, `snapshot_every_s`
+   apart (default 2 s). The page shows the count per camera and refreshes itself; **Cancel** stops it;
+2. scales the snapshots back to each camera's native size from the GA (`camera_mounts[].image_size`) if the
+   decoder resizes the stream (`[decode]`);
+3. calibrates all cameras together in a background thread (lens estimate included). Detection keeps
+   running;
+4. moves the previous results and the snapshots to `<dir>/history/<time>/`, writes the new results, and
+   adopts them. Each camera whose record, reference or overlay changed is **PROPOSED by the engineer who
+   pressed Calibrate now**, so another engineer must confirm it; its guard reference is re-captured. A
+   camera the run could not place (no tag linked it to the others) is dropped from calibration: it shows
+   **NOT CALIBRATED** and its geometric alerts are recorded but not sounded.
+
+Before the first run, the cameras show NOT CALIBRATED. (Without `ga`, the server expects vg360-calib's
+output in `dir`, and a missing `twin_cameras.json` or record is an error at start, as before.)
+
+If the run fails (for example no camera is linked to another through a shared tag), the current
+calibration stays as it was and the snapshots are kept in `history/` so the run can be repeated offline.
+
+A run survives a restart of the server: the run (`<dir>/run.json`) and each snapshot as it is taken
+(`<dir>/pending/<camera>/`) are on disk. After a restart the page says "resumed after a restart", the
+snapshots already taken are kept, and the run takes the rest and calibrates; a run that was calibrating
+starts its calibration again.
+
+![A calibration run in the console](img/14-calibration-run.jpg)
+
+*A run from the console. CAM-01 shared no tag with the other two cameras in this run, so it stays
+"not calibrated"; CAM-02 and CAM-03 are proposed and await confirmation.*
+
+### Offline
+
 ```bash
-vg360-calib calibrate --ga ga_deck.json --frames snapshots/ --out calib/
+vg360-server calibrate --ga ga_deck.json --frames snapshots/ --out calib/
+# the same as: vg360-calib calibrate ...   (options: --no-ga-refine, --min-person-px 48, --lens lens.json, --no-lens-estimate)
 ```
 
 ```
@@ -50,12 +140,16 @@ Per camera, the run goes through these steps:
 2. **Line segments** with LSD, using OpenCV's defaults, and duplicates merged.
 3. **Vanishing points** by sequential RANSAC. They give the focal length (Lean `focal_from_orthogonal_vps`),
    the world-up direction, and the deck-axis directions.
-4. **AprilTag detection**, in several passes at 2× and native resolution.
+4. **AprilTag detection**, in several passes (2×, 3× and native resolution, two binarisation splits, and a
+   locally contrast-normalised copy for compressed CCTV). The corners are the median over every pass
+   that decodes the tag, averaged with a sub-pixel fit of the tag's four border edges. On the synthetic
+   deck re-encoded with H.264 at CRF 35, this halves the 90th-percentile corner error (0.50 → 0.27 px,
+   mean 0.20 → 0.14 px) and recovers one more small tag.
 
 For the whole site:
 
-5. **Hold out** about 25 % of the flat tags as checkpoints.
-6. **Chain** single-tag poses (IPPE) from the reference tag.
+5. **Hold out** about 25 % of the flat tags as checkpoints, never a tag that links a camera to the others.
+6. **Chain** single-tag poses (IPPE) from the reference tag: the flat tag that links the most cameras.
 7. **Joint bundle adjustment** of all camera poses, focal lengths and tag poses: soft-L1 Levenberg–Marquardt
    with the vanishing-point priors.
 8. **Align the GA drawing**: scale, rotation and translation for the whole site, fitted by orientation-aware
@@ -161,7 +255,12 @@ so you can check that the deck edges are straight. `--curve` also prints the sco
 
 ```toml
 [calibration]
-dir = "calib"                          # vg360-calib's output (paths are relative to site.toml)
+dir = "calib"                          # calibration results (vg360-calib's output, or written by Calibrate now); relative to site.toml
+ga = "ga_deck.json"                    # the GA drawing: enables Calibrate now in the console
+snapshots = 9                          # frames per camera for Calibrate now (≥ 3)
+snapshot_every_s = 2.0                 # seconds between them
+# ga = "ga.png"; ga_mounts = "mounts.json"   # or the GA sheet itself, vectorised at each run
+twin_tol_m = 1.0                       # Rig Twin vs calibration: largest mast mismatch for using twin zones
 tamper_model = "calib/tamper_model.json"   # optional: the notebook's SAM-trained tamper classifier
 every_s = 1.0                          # tamper check interval per camera
 tol_m = 0.10                           # deck shift that invalidates a calibration
@@ -183,7 +282,8 @@ calibration cannot be confirmed.
 
 ## Confirm in the console
 
-**Calibration** (in the console's top bar) lists every calibrated camera: its overlay, focal length,
+**Calibration** (in the console's top bar) shows the latest calibration run and the **Calibrate now**
+button, then lists every camera (those without a calibration as **NOT CALIBRATED**): its overlay, focal length,
 position, tags and RMS, GA match, checkpoints, coverage, who proposed and who confirmed it, and the latest
 tamper check. Under them is the deck coverage plan.
 
@@ -191,7 +291,8 @@ tamper check. Under them is the deck coverage plan.
 
 The lifecycle follows the Lean model in `proofs/Calibration.lean`:
 
-- A new `twin_cameras.json` is **proposed** automatically (by `vg360-calib`). Its geometric alerts, from
+- A new `twin_cameras.json` is **proposed** automatically: by the engineer who ran **Calibrate now**, or by
+  `vg360-calib` when the file was written offline and picked up at start-up. Its geometric alerts, from
   rules with a zone or a distance, are recorded but **not sounded** until an engineer confirms it.
 - An **engineer** opens the overlay, checks that the green GA lines lie on the deck's real lines, and presses
   **Confirm calibration**. The confirmer cannot be the person who proposed it (four eyes). The
@@ -206,7 +307,7 @@ The lifecycle follows the Lean model in `proofs/Calibration.lean`:
 - If the camera moves (see below), the calibration becomes **INVALID**: its geometric alerts are suppressed
   again (Lean `no_zone_alert_when_invalid`), and a pending proposal is voided
   (`invalid_observation_voids_proposal`). Only a new proposal followed by a confirmation clears it
-  (`only_confirm_clears_invalid`). Re-run `vg360-calib` (or put the camera back), then press
+  (`only_confirm_clears_invalid`). Press **Calibrate now** again (or put the camera back), then press
   **Propose again** and have another engineer confirm.
 - **Propose again** re-reads the camera's record, camera model, reference image and overlay from
   `[calibration] dir` (no restart needed after a re-run of `vg360-calib`). If the calibration changed, its
@@ -214,6 +315,31 @@ The lifecycle follows the Lean model in `proofs/Calibration.lean`:
   re-captured.
 - Cameras with **NEEDS REVIEW** cannot be proposed or confirmed, and are never pending, even if an earlier
   calibration of the camera was proposed: re-run the calibration with more or bigger tags.
+
+## Zones and the plan frame
+
+A calibrated camera lives in the GA drawing's plan frame. Its deck zones must be in that frame too, or
+"in the red zone" is tested against the wrong part of the deck. Two ways keep them right:
+
+- **Zones on the GA drawing** (recommended). Add `zones` to the GA JSON, in drawing units
+  (`polygon: [[x, y], …]` or `center` + `r`), or in sheet pixels in the mounts file of `ga-vectorise`.
+  `rules` names the twin rules (`red` → restricted-area, `height` → height-zone, `lift` → drop-zone) or
+  `noun` names a zone noun directly; `cameras` (GA camera ids) limits a zone to some cameras. The
+  calibration writes them to `twin_cameras.json` in metres, and the calibrated cameras use them. They are
+  in the calibration's frame by construction; the deck coverage plan draws them (dashed orange). On a
+  calibrated camera, GA zones take precedence over the Rig Twin's.
+- **Rig Twin zones, checked**. When cameras are both in the Rig Twin (`twin_camera`) and calibrated, the
+  server fits the twin's plan to the calibration (rotation and shift, from the twin's mast positions and
+  the calibrated camera positions) every time either changes. If the masts agree within `twin_tol_m`
+  (default 1 m) the twin's zones are moved into the GA frame; if they do not, the twin's zones are **not
+  used** on those cameras, and the page and the evidence log (`twin-calibration-alignment`) say so. With
+  one such camera only the identity is checked; with two, the fit cannot detect a mirrored plan, so three
+  or more are better.
+
+![Zones and plan frame](img/15-zones-plan-frame.jpg)
+
+*GA zones in use; the Rig Twin of a different rig is refused because its masts are 1.6 m off after the
+best fit.*
 
 ## The calibration guard
 
@@ -256,6 +382,24 @@ the evidence log).
 percentile, more than `tol_m`. After 3 consecutive checks the calibration is INVALID, and a confirmation is
 refused until a new calibration is proposed.*
 
+### Lens health
+
+The tamper classes catch sudden changes. A lens that slowly gets dirty, salted or fogged never trips
+them, so each check also records the frame's sharpness and RMS contrast relative to the calibration
+reference (frames classed as tampered are left out). Over the last 600 checks (10 minutes at
+`every_s = 1`), the median of each is compared with the reference: below 0.75 the lens is **WARN**
+(schedule a clean), below 0.55 it is **DEGRADED**. DEGRADED is a DEGRADED observation for the lifecycle:
+zone alerts still sound and a pending proposal is kept (Lean `lens_degraded_keeps_zone_alerts`,
+`lens_degraded_keeps_pending`), but the camera stays flagged until the lens is cleaned and the
+calibration is proposed and confirmed again (`lens_degraded_is_sticky`). The median ignores passing people and vehicles, and
+RMS contrast does not change with the camera's gain or the light level. The first 60 checks are
+LEARNING. Changes are written to the evidence log (`lens-health-changed`).
+
+![Lens health](img/17-lens-health.jpg)
+
+The thresholds come from synthetic tests (a veil that halves the contrast, a 4-pass box blur), not from
+site footage: check them against your cameras' night and rain behaviour before relying on WARN.
+
 > **Tamper classifier MCC.** The notebook trains its classifier with SAM and scores it by MCC on ORB
 > features. The Rust runtime computes the same 7 features, but the point matcher is the camera guard's
 > pure-Rust one, so the geometric features are on the same scale without being identical. Re-score the
@@ -269,7 +413,8 @@ refused until a new calibration is proposed.*
 | in Rust (`vg360-calib`) | still notebook-only |
 |---|---|
 | temporal median, LSD, vanishing points, focal / up / deck axes | LINEA / LINEAE neural line detector (Rust uses LSD) |
-| AprilTag detection (pure-Rust tag36h11), IPPE, chained initialisation, joint bundle adjustment, held-out checkpoints, quality gate | GA drawing vectoriser (PDF / scan → GA JSON) |
+| AprilTag detection (pure-Rust tag36h11), IPPE, chained initialisation, joint bundle adjustment, held-out checkpoints, quality gate | PDF reading (export the sheet to PNG first) |
+| GA drawing vectoriser (classic path: LSD deskew, ink topology, outline, equipment, stairs) and GA JSON | the vectoriser's LINEAE line tiles (structure lines for display only) |
 | GA alignment to the tags, per-camera GA refinement | floor plan from the CCTV alone (orthomosaic, plane sweep, equipment heights) |
 | coverage, blind spots, overlaps, FOV polygons, twin camera records, overlays, deck SVG | as-built point-cloud / photo comparison, tape-survey mode, Monte-Carlo validation |
 | calibration lifecycle (Lean model), tamper features + classifier, metric deck shift, debounce | training the tamper classifier (SAM) and its MCC report |

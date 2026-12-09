@@ -90,6 +90,8 @@ pub(crate) struct App {
     pub security: access::Security,
     /// vg360-calib calibrations under the lifecycle (run mode with [calibration])
     pub calib: Option<calib::Calibrations>,
+    /// this app, for background work started from a frame (calibration runs)
+    pub me: std::sync::Weak<App>,
 }
 
 impl App {
@@ -124,7 +126,8 @@ impl App {
                     "monitored": cc.unmonitored.is_none(), "unmonitored_reason": cc.unmonitored}));
             }
         }
-        Arc::new(App {
+        Arc::new_cyclic(|me| App {
+            me: me.clone(),
             engine: Arc::new(Mutex::new(engine)),
             status: Status::default(),
             live: Arc::new(Live::default()),
@@ -285,7 +288,15 @@ pub(crate) fn process(app: &App, rgb: &Rgb, camera: &str, t: f64, source: FrameS
     let (v, frame) = app.engine.lock().unwrap().analyse(rgb, camera, t)?;
     if let Some(cal) = app.calib.as_ref().filter(|_| feeds_tamper_monitor(app, camera, source)) {
         // the tamper monitor runs on server time, never the frame's `t`
-        if let Some((chk, Some((from, to)))) = cal.observe(camera, rgb) {
+        let seen = cal.observe(camera, rgb);
+        if let Some(l) = seen.as_ref().and_then(|(chk, _)| chk.get("lens_changed")) {
+            app.evidence.camera_event(camera, "lens-health-changed", json!({"t": now(), "lens": l}));
+            eprintln!(
+                "calibration guard {camera}: lens {} -> {} (sharpness {} contrast {} of the reference)",
+                l["from"], l["to"], l["sharpness"], l["contrast"]
+            );
+        }
+        if let Some((chk, Some((from, to)))) = seen {
             let voided = from.pending && !to.pending;
             app.evidence.camera_event(camera, "calibration-guard-state-changed",
                 json!({"t": chk["t"], "frame_t": t, "from_state": from.state.label(), "to_state": to.state.label(), "proposal_voided": voided, "check": chk["check"]}));
@@ -296,6 +307,13 @@ pub(crate) fn process(app: &App, rgb: &Rgb, camera: &str, t: f64, source: FrameS
                 if voided { ", pending proposal voided" } else { "" },
                 chk["check"]["alarm_class"]
             );
+        }
+        // Calibrate now: snapshots from the cameras' own streams; calibrated off the frame loop
+        cal.capture_frame(camera, rgb);
+        if let Some(frames) = cal.take_captured() {
+            if let Some(me) = app.me.upgrade() {
+                std::thread::spawn(move || calibration_worker(me, frames));
+            }
         }
     }
     app.live.frame(camera, &v, &frame);
@@ -485,14 +503,35 @@ pub(crate) fn apply_twin(app: &App, v: Value, save: bool) -> Result<Value, (Stat
         let s = lk(&app.site);
         (s.cameras.iter().filter_map(|c| Some((c.name.clone(), c.twin_camera.clone()?))).collect::<Vec<_>>(), s.nouns.clone())
     };
-    let mut a = twin::apply(&v, &links, &nouns).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    // Calibrated cameras live in the GA drawing's plan frame; the twin has its own. Zones drawn on the GA
+    // win; otherwise the twin's are moved into the GA frame when the mast positions agree, and dropped
+    // (with a warning) when they do not.
+    let mut frames = std::collections::BTreeMap::new();
+    if let Some(cal) = &app.calib {
+        let al = cal.align_twin(&v, &links);
+        if let Some(al) = &al {
+            for n in &al.cameras {
+                frames.insert(n.clone(), if al.ok { twin::ZoneFrame::Moved(al.xf) } else { twin::ZoneFrame::Off });
+            }
+            eprintln!("calibration: Rig Twin vs GA frame: {}", al.note);
+            app.evidence.camera_event("site", "twin-calibration-alignment", serde_json::to_value(al).unwrap_or_default());
+        }
+        *lk(&cal.twin_align) = al.map(|a| serde_json::to_value(a).unwrap_or_default()).unwrap_or(Value::Null);
+    }
+    let mut a = twin::apply(&v, &links, &nouns, &frames).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     if let Some(cal) = &app.calib {
         for (name, site) in a.sites.iter_mut() {
             if let Some(c) = cal.runtime_camera(name) {
                 site.camera = Some(c); // the calibrated camera replaces the twin's model
                 site.lens = cal.runtime_lens(name);
+                match cal.ga_zones(name, &nouns) {
+                    Some(Ok(z)) => site.zones = z,
+                    Some(Err(e)) => return Err((StatusCode::BAD_REQUEST, e)),
+                    None => {}
+                }
             }
         }
+        a.zones = a.sites.iter().map(|(_, s)| s.zones.len()).sum();
     }
     {
         let mut e = app.engine.lock().unwrap();
@@ -608,15 +647,80 @@ pub(crate) fn calibration_to_engine(app: &App, cam: &str, reset: bool, why: &str
                 eprintln!("{cam}: re-applying the Rig Twin after a calibration change: {e}");
             }
         }
-    } else if let Some(rc) = cal.runtime_camera(cam) {
-        lk(&app.engine).camera.set_site(
-            cam,
-            vg360_engine::CameraSite { zones: vec![], px_per_metre: None, camera: Some(rc), lens: cal.runtime_lens(cam) },
-        );
+    } else {
+        // no calibration any more (dropped by a run): no calibrated model either; zones from the GA drawing
+        let rc = cal.runtime_camera(cam);
+        let lens = rc.as_ref().and_then(|_| cal.runtime_lens(cam));
+        let nouns = lk(&app.site).nouns.clone();
+        let zones = match cal.ga_zones(cam, &nouns) {
+            Some(Ok(z)) => z,
+            Some(Err(e)) => {
+                eprintln!("calibration {cam}: {e}");
+                vec![]
+            }
+            None => vec![],
+        };
+        lk(&app.engine).camera.set_site(cam, vg360_engine::CameraSite { zones, px_per_metre: None, camera: rc, lens });
     }
     if reset {
         let ok = lk(&app.engine).camera.reset_reference(cam);
         app.evidence.camera_event(cam, "reference-reset", json!({"t": now(), "reason": why, "guard": ok}));
+    }
+}
+
+/// A calibration run's snapshots, calibrated in the background: the changed cameras (proposed by the
+/// engineer who started the run) get their new model in the engine and a fresh guard reference.
+fn calibration_worker(app: AppRef, frames: std::collections::BTreeMap<String, vg360_calib::calibrate::Frames>) {
+    let Some(cal) = app.calib.as_ref() else { return };
+    let r = cal.calibrate(frames);
+    match &r {
+        Ok((lines, changed)) => {
+            for l in lines {
+                eprintln!("calibration run: {l}");
+            }
+            let who = calib::lk(&cal.run).as_ref().map(|r| r.started_by.clone()).unwrap_or_default();
+            for name in changed {
+                let state = cal.cams().get(name).map(|c| (c.id.clone(), c.p.clone()));
+                app.evidence.camera_event(
+                    name,
+                    "calibration-proposed",
+                    json!({"camera": name, "proposed_by": who, "source": "calibration run", "calibration": state.as_ref().map(|s| &s.0),
+                           "persisted": state.as_ref().map(|s| &s.1), "dropped": state.is_none()}),
+                );
+                calibration_to_engine(&app, name, true, "calibration run");
+            }
+        }
+        Err(e) => {
+            eprintln!("calibration run failed: {e}");
+            app.evidence.camera_event("site", "calibration-run-failed", json!({"error": e}));
+        }
+    }
+    cal.finish_run(&r);
+}
+
+/// `POST /api/calibration/run/start|cancel` (engineers): Calibrate now.
+async fn calib_run(
+    axum::Extension(app): axum::Extension<AppRef>,
+    axum::Extension(who): axum::Extension<auth::Identity>,
+    axum::extract::Path(action): axum::extract::Path<String>,
+) -> Response {
+    let Some(cal) = app.calib.as_ref() else {
+        return err(StatusCode::NOT_FOUND, "no [calibration] on this site");
+    };
+    let r = match action.as_str() {
+        "start" => cal.start_run(&who.name).map(|v| {
+            app.evidence.camera_event("site", "calibration-run-started", v);
+        }),
+        "cancel" => {
+            cal.cancel_run();
+            app.evidence.camera_event("site", "calibration-run-cancelled", json!({"by": who.name}));
+            Ok(())
+        }
+        _ => return err(StatusCode::NOT_FOUND, "unknown action"),
+    };
+    match r {
+        Ok(()) => axum::response::Redirect::to("/calibration").into_response(),
+        Err(e) => err(StatusCode::CONFLICT, e),
     }
 }
 
@@ -643,6 +747,7 @@ fn router(app: AppRef) -> Router {
         .route("/calibration", page(console::calibration))
         .route("/api/calibration", get(calib_get))
         .route("/api/calibration/files/{name}", get(calib_file))
+        .route("/api/calibration/run/{action}", post(calib_run))
         .route("/api/calibration/{cam}/{action}", post(calib_action))
         .route("/app.css", get(|| async { asset("text/css", include_str!("../static/app.css")) }))
         .route("/live.js", get(|| async { asset("text/javascript", include_str!("../static/live.js")) }))
@@ -788,7 +893,7 @@ fn user_cmd(args: &[String]) -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "usage: vg360-server serve --bundle DIR (--users FILE | --no-auth) [--addr 0.0.0.0:8000] [--threads N] [--state DIR]\n                    [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--gate approval+mcc|mcc|off] [--validation FILE] [--rules-config FILE]\n       vg360-server user add|key|list|remove --users FILE [--name NAME] [--role ROLE ...]\n       vg360-server frame --bundle DIR IMAGE [--camera ID] [--t SECONDS]\n       vg360-server run --config site.toml   (built with the `cameras` feature)\n       vg360-server tune-scored --bundle DIR --labels FILE [--rule ID] [--question ID] [--holdout 0.3] [--seed 1] [--write] [--validation FILE]";
+    let usage = "usage: vg360-server serve --bundle DIR (--users FILE | --no-auth) [--addr 0.0.0.0:8000] [--threads N] [--state DIR]\n                    [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--gate approval+mcc|mcc|off] [--validation FILE] [--rules-config FILE]\n       vg360-server user add|key|list|remove --users FILE [--name NAME] [--role ROLE ...]\n       vg360-server frame --bundle DIR IMAGE [--camera ID] [--t SECONDS]\n       vg360-server run --config site.toml   (built with the `cameras` feature)\n       vg360-server tune-scored --bundle DIR --labels FILE [--rule ID] [--question ID] [--holdout 0.3] [--seed 1] [--write] [--validation FILE]\n       vg360-server calibrate --ga ga_deck.json --frames DIR --out OUT [--lens lens.json] [--no-lens-estimate]   (rig camera calibration, as vg360-calib)\n       vg360-server ga-vectorise --drawing GA.png --mounts MOUNTS.json --out ga_deck.json [--check CHECK.png]   (GA sheet -> vg360.ga-deck/v1)";
     let run = || -> Result<(), String> {
         match args.get(1).map(String::as_str) {
             Some("serve") => {
@@ -889,7 +994,7 @@ fn main() {
                     twin: None,
                     twin_applied_at: None,
                     twin_path: Some(state.join("twin.json")),
-                    nouns,
+                    nouns: nouns.clone(),
                     guard: gcfg.is_some(),
                     guard_text,
                 };
@@ -897,16 +1002,34 @@ fn main() {
                     Some(c) => {
                         let links: Vec<(String, String)> =
                             cfg.cameras.iter().filter_map(|k| Some((k.name.clone(), k.calibration.clone()?))).collect();
-                        let cal =
-                            calib::Calibrations::load(&c.dir, c.tamper_model.as_deref(), &links, &state, c.every_s, c.tol_m)?;
+                        let cal = calib::Calibrations::load(
+                            &c.dir,
+                            c.tamper_model.as_deref(),
+                            &links,
+                            &state,
+                            c.every_s,
+                            c.tol_m,
+                            calib::RunSettings {
+                                ga: c.ga.clone(),
+                                ga_mounts: c.ga_mounts.clone(),
+                                snapshots: c.snapshots,
+                                snapshot_every_s: c.snapshot_every_s,
+                                twin_tol_m: c.twin_tol_m,
+                            },
+                        )?;
                         for (name, _) in &links {
                             if let (Some(rc), Some(k)) = (cal.runtime_camera(name), cfg.cameras.iter().find(|k| &k.name == name))
                             {
                                 if k.twin_camera.is_none() {
+                                    // zones drawn on the GA drawing: in the calibration's frame
+                                    let zones = match cal.ga_zones(name, &nouns) {
+                                        Some(z) => z?,
+                                        None => vec![],
+                                    };
                                     e.camera.set_site(
                                         name,
                                         vg360_engine::CameraSite {
-                                            zones: vec![],
+                                            zones,
                                             px_per_metre: None,
                                             camera: Some(rc),
                                             lens: cal.runtime_lens(name),
@@ -935,6 +1058,8 @@ fn main() {
             }
             Some("user") => user_cmd(&args),
             Some("tune-scored") => tune::tune_cmd(&args),
+            Some("calibrate") => vg360_calib::site::cli(&args[2..]),
+            Some("ga-vectorise") => vg360_calib::vectorise::cli(&args[2..]),
             Some("frame") => {
                 let mut eng = load(&args)?;
                 let path = args
@@ -978,7 +1103,7 @@ mod tests {
         .unwrap();
         t["cameras"][0]["res"] = json!("0x720");
         let id = t["cameras"][0]["id"].as_str().unwrap().to_string();
-        let e = twin::apply(&t, &[("site-cam".into(), id)], &twin::default_nouns()).err().unwrap();
+        let e = twin::apply(&t, &[("site-cam".into(), id)], &twin::default_nouns(), &Default::default()).err().unwrap();
         let r = twin_reply(Err((StatusCode::BAD_REQUEST, e.clone())));
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();

@@ -124,6 +124,24 @@ theorem no_zone_alert_when_invalid (s : CalState) (h : mayEmitZoneAlert s = true
   subst hs
   simp [mayEmitZoneAlert] at h
 
+/-- Lens health (slow dirt / fog on the lens, `LensHealth` in guard.rs) reports DEGRADED as an
+    observation. It can never make a valid calibration INVALID or mute its zone alerts ... -/
+theorem lens_degraded_keeps_zone_alerts (c : Cam) :
+    c.state ≠ .invalid → mayEmitZoneAlert (step c (.observe .degraded)).state = true := by
+  cases c with
+  | mk st p => cases st <;> cases p <;> decide
+
+/-- ... never voids a pending proposal ... -/
+theorem lens_degraded_keeps_pending (c : Cam) :
+    (step c (.observe .degraded)).pending = c.pending := by
+  cases c with
+  | mk st p => cases st <;> cases p <;> decide
+
+/-- ... and stays flagged until a confirmation (a later OK observation does not clear it). -/
+theorem lens_degraded_is_sticky (p : Bool) :
+    (step (step ⟨.ok, p⟩ (.observe .degraded)) (.observe .ok)).state = .degraded := by
+  cases p <;> decide
+
 /-! ## 4. Coverage accounting: every walkable cell is either blind (0 cameras) or covered. -/
 
 /-- Number of walkable cells seen by no camera (count = 0) and by at least one (count > 0). -/
@@ -153,6 +171,9 @@ end VG360
 #print axioms VG360.only_confirm_clears_invalid
 #print axioms VG360.invalid_observation_voids_proposal
 #print axioms VG360.no_zone_alert_when_invalid
+#print axioms VG360.lens_degraded_keeps_zone_alerts
+#print axioms VG360.lens_degraded_keeps_pending
+#print axioms VG360.lens_degraded_is_sticky
 #print axioms VG360.coverage_partition
 
 namespace VG360.Tamper

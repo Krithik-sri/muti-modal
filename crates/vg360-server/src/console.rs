@@ -410,17 +410,102 @@ pub fn calibration(app: &App, who: &Identity) -> String {
     let ga_skipped = crate::lk(&cal.report)["ga_skipped"].as_str().map(str::to_string);
     let mut b = format!(
         r#"<h1>Calibration <small>{} {}</small></h1>
-<p class="note">Each camera was calibrated by <code>vg360-calib</code> from its snapshots, the AprilTags (metric scale, links between cameras) and the GA drawing. A calibration is <b>PROPOSED</b> until an engineer checks its overlay and <b>confirms</b> it; until then, and whenever the camera has moved (<b>INVALID</b>), the camera's geometric alerts (zones, distances) are recorded but not sounded. Only a new proposal followed by a confirmation clears INVALID (Lean <code>only_confirm_clears_invalid</code>). <b>Propose again</b> re-reads the camera's record, reference and overlay from vg360-calib's output; a confirmation must be by another engineer, is refused if those files changed since the proposal, for a calibration that needs review, or for a camera the tamper monitor does not watch, and re-captures the camera guard's reference at the confirmed pose. Tamper monitor: {}.</p>
-<section class="kpis"><div class="kpi"><b>{:.1} %</b><span>deck covered</span><em>{} m² walkable</em></div><div class="kpi"><b>{:.1} %</b><span>seen by 2+ cameras</span><em>overlaps</em></div><div class="kpi"><b>{}</b><span>blind spots</span><em>largest {} m²</em></div></section>"#,
+<p class="note">Each camera was calibrated by <code>vg360-calib</code> from its snapshots, the AprilTags (metric scale, links between cameras) and the GA drawing. A calibration is <b>PROPOSED</b> until an engineer checks its overlay and <b>confirms</b> it; until then, and whenever the camera has moved (<b>INVALID</b>), the camera's geometric alerts (zones, distances) are recorded but not sounded. Only a new proposal followed by a confirmation clears INVALID (Lean <code>only_confirm_clears_invalid</code>). <b>Propose again</b> re-reads the camera's record, reference and overlay from vg360-calib's output; a confirmation must be by another engineer, is refused if those files changed since the proposal, for a calibration that needs review, or for a camera the tamper monitor does not watch, and re-captures the camera guard's reference at the confirmed pose. Tamper monitor: {}.</p>"#,
         esc(st["site"].as_str().unwrap_or("")),
         esc(st["deck"].as_str().unwrap_or("")),
         esc(&cal.model_label),
-        st["covered_fraction"].as_f64().unwrap_or(0.0) * 100.0,
-        st["walkable_m2"],
-        st["multi_covered_fraction"].as_f64().unwrap_or(0.0) * 100.0,
-        st["blind_spots"].as_array().map(|a| a.len()).unwrap_or(0),
-        st["blind_spots"][0]["area_m2"]
     );
+    // in-app calibration runs (Calibrate now)
+    if let Some(ga) = cal.runs.ga.as_ref() {
+        let run = crate::lk(&cal.run).clone();
+        let busy = run.as_ref().is_some_and(|r| r.phase == "capturing" || r.phase == "calibrating");
+        let _ = write!(
+            b,
+            r#"<section class="card"><h3>Calibration run <small>GA drawing: {}</small></h3>"#,
+            esc(&ga.display().to_string())
+        );
+        match &run {
+            Some(r) => {
+                let cap: Vec<String> = r.captured.iter().map(|(n, k)| format!("{} {k}/{}", esc(n), cal.runs.snapshots)).collect();
+                let tone = match r.phase.as_str() {
+                    "done" => "ok",
+                    "failed" => "bad",
+                    _ => "warn",
+                };
+                let _ = write!(
+                    b,
+                    r#"<p><span class="pill {tone}">{}</span> started by {} at {}{} · snapshots: {}</p><p class="note">{}</p>"#,
+                    esc(&r.phase),
+                    esc(&r.started_by),
+                    esc(&r.started_at),
+                    r.finished_at.as_ref().map(|f| format!(", finished {}", esc(f))).unwrap_or_default(),
+                    cap.join(", "),
+                    esc(&r.message).replace(" | ", "<br>")
+                );
+            }
+            None => b.push_str(r#"<p class="note">No calibration run yet.</p>"#),
+        }
+        if eng {
+            if busy {
+                if run.as_ref().is_some_and(|r| r.phase == "capturing") {
+                    b.push_str(r#"<form method="post" action="/api/calibration/run/cancel" style="display:inline"><button>Cancel</button></form>"#);
+                }
+                b.push_str(r#"<script>setTimeout(() => location.reload(), 3000)</script>"#);
+            } else {
+                let _ = write!(
+                    b,
+                    r#"<form method="post" action="/api/calibration/run/start" style="display:inline"><button title="lay out the AprilTags first; keep the cameras still">Calibrate now</button></form> <span class="note">takes {} snapshots per camera from its own stream, {} s apart, then calibrates all cameras together in the background; the results replace the current ones (kept in history/) and are proposed by you: another engineer confirms</span>"#,
+                    cal.runs.snapshots, cal.runs.snapshot_every_s
+                );
+            }
+        }
+        b.push_str("</section>");
+    }
+    if !st.is_null() {
+        let _ = write!(
+            b,
+            r#"<section class="kpis"><div class="kpi"><b>{:.1} %</b><span>deck covered</span><em>{} m² walkable</em></div><div class="kpi"><b>{:.1} %</b><span>seen by 2+ cameras</span><em>overlaps</em></div><div class="kpi"><b>{}</b><span>blind spots</span><em>largest {} m²</em></div></section>"#,
+            st["covered_fraction"].as_f64().unwrap_or(0.0) * 100.0,
+            st["walkable_m2"],
+            st["multi_covered_fraction"].as_f64().unwrap_or(0.0) * 100.0,
+            st["blind_spots"].as_array().map(|a| a.len()).unwrap_or(0),
+            st["blind_spots"][0]["area_m2"]
+        );
+    }
+    // plan frame of the zones on calibrated cameras
+    {
+        let nz = st["zones"].as_array().map(|z| z.len()).unwrap_or(0);
+        let ta = crate::lk(&cal.twin_align).clone();
+        let mut x = String::new();
+        if nz > 0 {
+            let _ = write!(
+                x,
+                r#"<p><span class="pill ok">GA zones</span> {nz} zone(s) drawn on the GA drawing are used on the calibrated cameras: same plan frame as the calibration by construction.</p>"#
+            );
+        }
+        if !ta.is_null() {
+            let tone = if ta["ok"] == true { "ok" } else { "bad" };
+            let _ = write!(
+                x,
+                r#"<p><span class="pill {tone}">Rig Twin {}</span> {}{}</p>"#,
+                if ta["ok"] == true { "aligned" } else { "NOT aligned" },
+                esc(ta["note"].as_str().unwrap_or("")),
+                if nz > 0 { " (GA zones take precedence on calibrated cameras)" } else { "" }
+            );
+        }
+        if !x.is_empty() {
+            let _ = write!(b, r#"<section class="card"><h3>Zones and plan frame</h3>{x}</section>"#);
+        }
+    }
+    for (name, (id, why)) in crate::lk(&cal.uncalibrated).iter() {
+        let _ = write!(
+            b,
+            r#"<section class="card"><h3>{} <small>calibration {}</small> <span class="pill warn">NOT CALIBRATED</span></h3><p class="note">{}. Its geometric alerts are recorded but not sounded.</p></section>"#,
+            esc(name),
+            esc(id),
+            esc(why)
+        );
+    }
     if let Some(why) = ga_skipped {
         let _ = write!(b, r#"<div class="banner warn">vg360-calib: {}</div>"#, esc(&why));
     }
@@ -464,8 +549,31 @@ pub fn calibration(app: &App, who: &Identity) -> String {
             .as_ref()
             .map(|l| {
                 let k = &l["check"];
+                let lens = &k["lens"];
+                let lens_txt = if lens.is_null() {
+                    String::new()
+                } else {
+                    let st = lens["status"].as_str().unwrap_or("");
+                    let tone = match st {
+                        "OK" => "ok",
+                        "DEGRADED" => "bad",
+                        _ => "warn",
+                    };
+                    format!(
+                        r#"<br>lens <span class="pill {tone}">{}</span> sharpness {} · contrast {} of the reference (median of {} checks){}"#,
+                        esc(st),
+                        lens["sharpness"],
+                        lens["contrast"],
+                        lens["samples"],
+                        match st {
+                            "DEGRADED" => " — clean the lens or housing window, then propose and confirm the calibration again",
+                            "WARN" => " — schedule a lens clean",
+                            _ => "",
+                        }
+                    )
+                };
                 format!(
-                    "{} · deck shift {} m · rotation {}° · {} consecutive{}",
+                    "{} · deck shift {} m · rotation {}° · {} consecutive{}{}",
                     esc(k["class"].as_str().unwrap_or("")),
                     k["deck_shift_p90_m"],
                     k["rotation_deg"],
@@ -474,7 +582,8 @@ pub fn calibration(app: &App, who: &Identity) -> String {
                         format!(" · <b>ALARM {}</b>", esc(k["alarm_class"].as_str().unwrap_or("")))
                     } else {
                         String::new()
-                    }
+                    },
+                    lens_txt
                 )
             })
             .unwrap_or_else(|| match &c.unmonitored {
@@ -536,9 +645,14 @@ pub fn calibration(app: &App, who: &Identity) -> String {
             cat = esc(c.p.confirmed_at.as_deref().unwrap_or("")),
         );
     }
-    let _ = write!(
-        b,
-        r#"<section class="card embed"><h3>Deck coverage <small>FOV of each camera, blind spots (walkable deck no camera sees a standing person on)</small></h3><img class="plan" src="/api/calibration/files/deck_coverage.svg" alt="deck coverage"></section>"#
-    );
+    if cal.file("ga_check.png").is_some() {
+        b.push_str(r#"<section class="card embed"><h3>GA drawing, vectorised <small>outline blue, equipment green, stairs orange, mast marks red: check them against the sheet</small></h3><a href="/api/calibration/files/ga_check.png" target="_blank"><img class="plan" src="/api/calibration/files/ga_check.png" alt="vectorised GA drawing"></a></section>"#);
+    }
+    if !st.is_null() {
+        let _ = write!(
+            b,
+            r#"<section class="card embed"><h3>Deck coverage <small>FOV of each camera, blind spots (walkable deck no camera sees a standing person on)</small></h3><img class="plan" src="/api/calibration/files/deck_coverage.svg" alt="deck coverage"></section>"#
+        );
+    }
     shell(app, who, "/calibration", &b)
 }

@@ -103,6 +103,30 @@ pub struct CalibrationSection {
     pub every_s: f64,
     #[serde(default = "tol")]
     pub tol_m: f64,
+    /// the GA drawing (`vg360.ga-deck/v1` JSON, or a raster sheet with `ga_mounts`): enables
+    /// **Calibrate now** in the console; relative to site.toml
+    pub ga: Option<PathBuf>,
+    /// a raster GA sheet's mast marks, AprilTags and zones (see `vg360-server ga-vectorise`)
+    pub ga_mounts: Option<PathBuf>,
+    /// snapshots per camera for Calibrate now (at least 3)
+    #[serde(default = "snapshots")]
+    pub snapshots: usize,
+    /// seconds between those snapshots
+    #[serde(default = "snapshot_every")]
+    pub snapshot_every_s: f64,
+    /// Rig Twin zones on calibrated cameras: largest mast-position mismatch (m) between the twin and the
+    /// calibration accepted for moving the twin's zones into the GA frame
+    #[serde(default = "twin_tol")]
+    pub twin_tol_m: f64,
+}
+fn snapshots() -> usize {
+    9
+}
+fn snapshot_every() -> f64 {
+    2.0
+}
+fn twin_tol() -> f64 {
+    1.0
 }
 fn one() -> f64 {
     1.0
@@ -274,6 +298,14 @@ pub fn load(path: &Path) -> Result<(SiteCfg, Vec<Camera>, Vec<(String, CameraSit
     if let Some(c) = &mut cfg.calibration {
         c.dir = rel(&c.dir);
         c.tamper_model = c.tamper_model.as_ref().map(|p| rel(p));
+        c.ga = c.ga.as_ref().map(|p| rel(p));
+        c.ga_mounts = c.ga_mounts.as_ref().map(|p| rel(p));
+        if c.snapshots < 3 {
+            return Err("[calibration] snapshots: at least 3".into());
+        }
+        if !(c.snapshot_every_s.is_finite() && c.snapshot_every_s > 0.0) {
+            return Err("[calibration] snapshot_every_s must be more than 0".into());
+        }
     }
     if !(cfg.fps.is_finite() && cfg.fps > 0.0) {
         return Err("fps must be more than 0".into());

@@ -11,6 +11,14 @@
 //!   vg360-calib is picked up without a restart; the SHA-256 of the record, overlay and reference are
 //!   kept with the proposal, and a confirmation is refused if any of those files changed since.
 //! * The tamper monitor's clock is the server's (`crate::now()`), never a client's.
+//! * **Calibrate now** (with `ga`): the server takes snapshots from each linked camera's own stream,
+//!   calibrates all cameras together in a background thread with `vg360-calib`, moves the previous
+//!   results and the snapshots to `dir/history/<time>/`, writes the new results and adopts them: each
+//!   camera whose record, reference or overlay changed is PROPOSED by the engineer who started the run
+//!   (another engineer must confirm). A camera the run could not calibrate (no tag linked it) is dropped
+//!   from calibration management (its geometric alerts stay muted). The run and its snapshots are kept on
+//!   disk and resume after a restart. Without `ga`, a missing `twin_cameras.json` or record is an error
+//!   (vg360-calib's output is expected); with `ga`, such cameras are just "not calibrated yet".
 //!
 //! ```toml
 //! [calibration]
@@ -18,6 +26,9 @@
 //! tamper_model = "calib/tamper_model.json"   # the notebook's SAM-trained classifier (default: its rule baseline)
 //! every_s = 1.0        # tamper check interval per camera
 //! tol_m = 0.10         # deck shift that invalidates a calibration
+//! ga = "ga_deck.json"  # the GA drawing: enables Calibrate now (snapshots from the live cameras, calibrated here)
+//! snapshots = 9        # frames per camera for Calibrate now
+//! snapshot_every_s = 2.0
 //!
 //! [[camera]]
 //! name = "RIG7-CAM03"
@@ -66,6 +77,8 @@ pub struct CalCamera {
     /// bumped whenever the camera is re-loaded from disk: a check started before is dropped
     generation: u64,
     next_check: f64,
+    /// last lens-health status reported (OK | WARN | DEGRADED), for change events
+    pub lens_status: String,
 }
 
 pub struct Calibrations {
@@ -82,6 +95,89 @@ pub struct Calibrations {
     tol_m: f64,
     /// serialises snapshot + write of the state file
     save_lock: Mutex<()>,
+    /// in-app calibration runs
+    pub runs: RunSettings,
+    /// (site camera name, calibration id) of every camera under calibration management
+    links: Vec<(String, String)>,
+    /// linked cameras without a calibration: name -> (calibration id, why)
+    pub uncalibrated: Mutex<BTreeMap<String, (String, String)>>,
+    /// the latest calibration run (shown on the Calibration page; kept in `dir/run.json`)
+    pub run: Mutex<Option<Run>>,
+    capture: Mutex<Option<Capture>>,
+    /// the last Rig Twin ↔ calibration plan-frame check (shown on the Calibration page)
+    pub twin_align: Mutex<Value>,
+}
+
+/// How a Rig Twin's plan relates to the calibration's (GA) plan frame, from the cameras that are both
+/// in the twin (`twin_camera`) and calibrated: a rigid 2-D fit of the twin's mast positions to the
+/// calibrated camera positions. `xf` maps twin plan metres into the GA frame.
+#[derive(Clone, Debug, Serialize)]
+pub struct TwinAlign {
+    pub cameras: Vec<String>,
+    pub rotation_deg: f64,
+    pub shift_m: [f64; 2],
+    /// residual of the mast positions after the fit (max), and before it (identity)
+    pub residual_m: f64,
+    pub residual_identity_m: f64,
+    pub ok: bool,
+    pub note: String,
+    #[serde(skip)]
+    pub xf: [f64; 3],
+}
+
+impl TwinAlign {
+    pub fn apply(&self, p: [f64; 2]) -> [f64; 2] {
+        let (c, s) = (self.xf[0].cos(), self.xf[0].sin());
+        [c * p[0] - s * p[1] + self.xf[1], s * p[0] + c * p[1] + self.xf[2]]
+    }
+}
+
+/// Rigid 2-D fit (rotation + translation, no scale: both plans are in metres) of `a` onto `b`.
+pub fn rigid_2d(a: &[[f64; 2]], b: &[[f64; 2]]) -> [f64; 3] {
+    let n = a.len() as f64;
+    let ca = a.iter().fold([0.0, 0.0], |s, p| [s[0] + p[0] / n, s[1] + p[1] / n]);
+    let cb = b.iter().fold([0.0, 0.0], |s, p| [s[0] + p[0] / n, s[1] + p[1] / n]);
+    let (mut sc, mut ss) = (0.0, 0.0);
+    for (p, q) in a.iter().zip(b) {
+        let (u, v) = ([p[0] - ca[0], p[1] - ca[1]], [q[0] - cb[0], q[1] - cb[1]]);
+        sc += u[0] * v[0] + u[1] * v[1];
+        ss += u[0] * v[1] - u[1] * v[0];
+    }
+    let th = if a.len() >= 2 { ss.atan2(sc) } else { 0.0 };
+    let (c, s) = (th.cos(), th.sin());
+    [th, cb[0] - (c * ca[0] - s * ca[1]), cb[1] - (s * ca[0] + c * ca[1])]
+}
+
+/// `[calibration]` settings of in-app runs.
+#[derive(Clone, Debug, Default)]
+pub struct RunSettings {
+    /// the GA drawing; None: no in-app runs (vg360-calib's output only)
+    pub ga: Option<PathBuf>,
+    /// a raster GA sheet's mast marks, AprilTags and zones
+    pub ga_mounts: Option<PathBuf>,
+    pub snapshots: usize,
+    pub snapshot_every_s: f64,
+    pub twin_tol_m: f64,
+}
+
+/// A calibration run started from the console.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Run {
+    pub started_by: String,
+    pub started_at: String,
+    /// capturing | calibrating | done | failed | cancelled
+    pub phase: String,
+    /// snapshots taken per site camera
+    pub captured: BTreeMap<String, usize>,
+    pub message: String,
+    pub finished_at: Option<String>,
+}
+
+struct Capture {
+    /// site camera name -> gray snapshots
+    frames: BTreeMap<String, Vec<Vec<u8>>>,
+    size: BTreeMap<String, (usize, usize)>,
+    next: BTreeMap<String, f64>,
 }
 
 /// Poison-tolerant lock: a panic elsewhere must not take every calibrated camera down with it.
@@ -298,8 +394,17 @@ impl Calibrations {
         state_dir: &Path,
         every_s: f64,
         tol_m: f64,
+        runs: RunSettings,
     ) -> Result<Calibrations, String> {
-        let v = read_twin(dir)?;
+        let in_app = runs.ga.is_some();
+        let v = match read_twin(dir) {
+            Ok(v) => v,
+            // nothing calibrated yet: Calibrate now will write it
+            Err(_) if in_app && !dir.join("twin_cameras.json").exists() => {
+                json!({"schema": "vg360.twin-cameras/v1", "cameras": {}, "site": null, "report": null})
+            }
+            Err(e) => return Err(e),
+        };
         let tm: Option<TamperModel> = match model {
             Some(m) => Some(
                 TamperModel::from_json(&std::fs::read_to_string(m).map_err(|e| format!("{}: {e}", m.display()))?)
@@ -321,7 +426,12 @@ impl Calibrations {
         };
         let bounds = deck_bounds(&v);
         let mut cams = BTreeMap::new();
+        let mut uncalibrated = BTreeMap::new();
         for (name, id) in links {
+            if in_app && v["cameras"][id].is_null() {
+                uncalibrated.insert(name.clone(), (id.clone(), "not calibrated yet: press Calibrate now".to_string()));
+                continue;
+            }
             let l = load_camera(dir, &v, name, id, &tm, bounds, tol_m)?;
             let review = needs_review(&l.record);
             let mut ps = saved.get(name).cloned().unwrap_or_default();
@@ -364,6 +474,7 @@ impl Calibrations {
                     busy: false,
                     generation: 0,
                     next_check: 0.0,
+                    lens_status: "OK".into(),
                 },
             );
         }
@@ -378,8 +489,15 @@ impl Calibrations {
             model: tm,
             tol_m,
             save_lock: Mutex::new(()),
+            runs,
+            links: links.to_vec(),
+            uncalibrated: Mutex::new(uncalibrated),
+            run: Mutex::new(None),
+            capture: Mutex::new(None),
+            twin_align: Mutex::new(Value::Null),
         };
         c.save();
+        c.resume_run();
         Ok(c)
     }
 
@@ -420,6 +538,9 @@ impl Calibrations {
     /// Whether geometric alerts of this camera may sound: calibration confirmed, not INVALID (Lean
     /// `mayEmitZoneAlert`), and watched by the tamper monitor. None: not under calibration management.
     pub fn zone_ok(&self, name: &str) -> Option<(bool, String)> {
+        if let Some((_, why)) = lk(&self.uncalibrated).get(name) {
+            return Some((false, format!("camera not calibrated ({why})")));
+        }
         let g = self.cams();
         let c = g.get(name)?;
         let lc = lifecycle(&c.p);
@@ -475,7 +596,11 @@ impl Calibrations {
         let before = lifecycle(&c.p);
         let after = before.step(Ev::Observe(chk.observation));
         c.p.lifecycle = Some(after);
-        let v = json!({"t": now, "check": chk, "state": after.state.label(), "pending": after.pending});
+        let mut v = json!({"t": now, "check": chk, "state": after.state.label(), "pending": after.pending});
+        if let Some(l) = chk.lens.as_ref().filter(|l| l.status != "LEARNING" && l.status != c.lens_status) {
+            v["lens_changed"] = json!({"from": c.lens_status, "to": l.status, "sharpness": l.sharpness, "contrast": l.contrast});
+            c.lens_status = l.status.clone();
+        }
         c.last = Some(v.clone());
         let changed = (after != before).then_some((before, after));
         if after.state == CalState::Invalid && before.state != CalState::Invalid {
@@ -516,6 +641,7 @@ impl Calibrations {
         c.generation += 1;
         c.next_check = 0.0;
         c.last = None;
+        c.lens_status = "OK".into();
         let lc = lifecycle(&c.p).step(Ev::Propose);
         c.p.lifecycle = Some(lc);
         c.p.proposed_by = Some(who.into());
@@ -606,18 +732,509 @@ impl Calibrations {
                 )
             })
             .collect();
+        let unc: BTreeMap<String, Value> =
+            lk(&self.uncalibrated).iter().map(|(n, (id, why))| (n.clone(), json!({"calibration": id, "reason": why}))).collect();
         json!({"dir": self.dir.display().to_string(), "tamper_model": self.model_label, "every_s": self.every_s, "tol_m": self.tol_m,
-               "ga_skipped": lk(&self.report)["ga_skipped"], "cameras": cams})
+               "ga_skipped": lk(&self.report)["ga_skipped"], "cameras": cams, "uncalibrated": unc,
+               "ga": self.runs.ga.as_ref().map(|p| p.display().to_string()), "run": *lk(&self.run)})
     }
 
     pub fn file(&self, name: &str) -> Option<PathBuf> {
         // only vg360-calib's own artefacts
         let ok = name == "deck_coverage.svg"
+            || name == "ga_check.png"
             || ((name.starts_with("overlay_") || name.starts_with("reference_"))
                 && name.ends_with(".png")
                 && !name.contains(['/', '\\'])
                 && !name.contains(".."));
         ok.then(|| self.dir.join(name)).filter(|p| p.exists())
+    }
+}
+
+impl Calibrations {
+    // ------------------------------------------------------------------ zones and the plan frame
+
+    /// Check (and fit) the Rig Twin's plan against the calibration's GA frame. None: no camera is both
+    /// in the twin and calibrated, so there is nothing to compare.
+    pub fn align_twin(&self, twin: &Value, links: &[(String, String)]) -> Option<TwinAlign> {
+        let (mut names, mut a, mut b) = (vec![], vec![], vec![]);
+        {
+            let g = self.cams();
+            for (name, tid) in links {
+                let Some(cam) = g.get(name).map(|c| &c.cam) else { continue };
+                let Some(tc) = twin["cameras"].as_array().into_iter().flatten().find(|c| c["id"].as_str() == Some(tid)) else {
+                    continue;
+                };
+                let (Some(x), Some(y)) = (tc["x"].as_f64(), tc["y"].as_f64()) else { continue };
+                names.push(name.clone());
+                a.push([x, y]);
+                b.push([cam.c[0], cam.c[1]]);
+            }
+        }
+        if names.is_empty() {
+            return None;
+        }
+        let dist = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
+        let ident = a.iter().zip(&b).map(|(p, q)| dist(*p, *q)).fold(0.0, f64::max);
+        // one camera fixes no rotation: then only the identity is checked
+        let xf = if names.len() >= 2 { rigid_2d(&a, &b) } else { [0.0, 0.0, 0.0] };
+        let mut al = TwinAlign {
+            cameras: names.clone(),
+            rotation_deg: (xf[0].to_degrees() * 100.0).round() / 100.0,
+            shift_m: [(xf[1] * 1000.0).round() / 1000.0, (xf[2] * 1000.0).round() / 1000.0],
+            residual_m: 0.0,
+            residual_identity_m: (ident * 1000.0).round() / 1000.0,
+            ok: false,
+            note: String::new(),
+            xf,
+        };
+        al.residual_m = (a.iter().zip(&b).map(|(p, q)| dist(al.apply(*p), *q)).fold(0.0, f64::max) * 1000.0).round() / 1000.0;
+        al.ok = al.residual_m <= self.runs.twin_tol_m;
+        al.note = match (al.ok, names.len()) {
+            (true, 1) => format!(
+                "one calibrated twin camera: the twin's plan is used as it is (mast {} m from the calibration)",
+                al.residual_m
+            ),
+            (true, 2) => format!(
+                "twin zones moved into the GA frame (rotation {}°, shift {:?} m; 2 masts, residual {} m: a third calibrated twin camera would make the check stronger)",
+                al.rotation_deg, al.shift_m, al.residual_m
+            ),
+            (true, _) => format!(
+                "twin zones moved into the GA frame (rotation {}°, shift {:?} m; {} masts agree within {} m)",
+                al.rotation_deg,
+                al.shift_m,
+                names.len(),
+                al.residual_m
+            ),
+            (false, _) => format!(
+                "the Rig Twin's plan does not match the calibration (masts off by up to {} m after the best fit, tolerance {} m): its zones are NOT used on {}; put the zones on the GA drawing (\"zones\"), or fix the twin's camera positions",
+                al.residual_m,
+                self.runs.twin_tol_m,
+                names.join(", ")
+            ),
+        };
+        Some(al)
+    }
+
+    /// Deck zones drawn on the GA drawing for a site camera, in the calibrated plan frame (None: the
+    /// camera is not calibrated or the GA has no zones). `cameras` on a zone limits it to those GA ids.
+    pub fn ga_zones(
+        &self,
+        name: &str,
+        nouns: &BTreeMap<String, String>,
+    ) -> Option<Result<Vec<vg360_engine::vg360_core::geometry::Zone>, String>> {
+        let id = self.cams().get(name)?.id.clone();
+        let site = lk(&self.site);
+        let zones = site["zones"].as_array().filter(|z| !z.is_empty())?;
+        let mut out = vec![];
+        for z in zones {
+            let cams: Vec<&str> = z["cameras"].as_array().into_iter().flatten().filter_map(|c| c.as_str()).collect();
+            if !cams.is_empty() && !cams.contains(&id.as_str()) {
+                continue;
+            }
+            let zid = z["id"].as_str().unwrap_or("GA-zone");
+            let poly: Vec<(i64, i64)> = z["polygon_m"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|p| {
+                    (
+                        (p[0].as_f64().unwrap_or(0.0) * 1000.0).round() as i64,
+                        (p[1].as_f64().unwrap_or(0.0) * 1000.0).round() as i64,
+                    )
+                })
+                .collect();
+            let mut zn: Vec<String> =
+                z["rules"].as_array().into_iter().flatten().filter_map(|r| nouns.get(r.as_str()?).cloned()).collect();
+            if let Some(n) = z["noun"].as_str() {
+                zn.push(n.to_string());
+            }
+            for (k, noun) in zn.iter().enumerate() {
+                let zid2 = if k == 0 { zid.to_string() } else { format!("{zid}-{noun}") };
+                match vg360_engine::vg360_core::deck::deck_zone(&zid2, noun, &poly) {
+                    Ok(dz) => out.push(dz),
+                    Err(e) => return Some(Err(format!("GA zone {zid}: {e}"))),
+                }
+            }
+        }
+        Some(Ok(out))
+    }
+
+    // ------------------------------------------------------------------ in-app calibration runs
+
+    fn run_file(&self) -> PathBuf {
+        self.dir.join("run.json")
+    }
+
+    /// Snapshots of the run in progress, one folder per site camera (kept across restarts).
+    fn pending_dir(&self) -> PathBuf {
+        self.dir.join("pending")
+    }
+
+    fn save_run(&self, r: &Run) {
+        let _ = std::fs::create_dir_all(&self.dir);
+        let tmp = self.run_file().with_extension("json.tmp");
+        if std::fs::write(&tmp, serde_json::to_string_pretty(r).unwrap_or_default()).is_ok() {
+            let _ = std::fs::rename(&tmp, self.run_file());
+        }
+    }
+
+    /// Start a run (Calibrate now): snapshots are taken from the cameras' own streams from the next frames.
+    pub fn start_run(&self, who: &str) -> Result<Value, String> {
+        if self.runs.ga.is_none() {
+            return Err("no GA drawing ([calibration] ga): calibrate offline with vg360-calib".into());
+        }
+        if self.links.is_empty() {
+            return Err("no camera has `calibration = \"<id>\"` in site.toml".into());
+        }
+        let mut run = lk(&self.run);
+        if run.as_ref().is_some_and(|r| r.phase == "capturing" || r.phase == "calibrating") {
+            return Err("a calibration run is already in progress".into());
+        }
+        let r = Run {
+            started_by: who.into(),
+            started_at: now_iso(),
+            phase: "capturing".into(),
+            captured: self.links.iter().map(|(n, _)| (n.clone(), 0)).collect(),
+            message: format!(
+                "taking {} snapshots per camera, {} s apart: keep the cameras still and the AprilTags on the deck",
+                self.runs.snapshots, self.runs.snapshot_every_s
+            ),
+            finished_at: None,
+        };
+        *lk(&self.capture) = Some(Capture { frames: BTreeMap::new(), size: BTreeMap::new(), next: BTreeMap::new() });
+        let _ = std::fs::remove_dir_all(self.pending_dir());
+        self.save_run(&r);
+        let v = serde_json::to_value(&r).unwrap_or_default();
+        *run = Some(r);
+        Ok(v)
+    }
+
+    pub fn cancel_run(&self) {
+        *lk(&self.capture) = None;
+        let mut run = lk(&self.run);
+        if let Some(r) = run.as_mut().filter(|r| r.phase == "capturing") {
+            r.phase = "cancelled".into();
+            r.message = "cancelled".into();
+            r.finished_at = Some(now_iso());
+            self.save_run(r);
+        }
+        drop(run);
+        let _ = std::fs::remove_dir_all(self.pending_dir());
+    }
+
+    /// One frame of a linked camera's own stream while a run is capturing: kept every `snapshot_every_s`
+    /// of server time, and written to `dir/pending/<camera>/`.
+    pub fn capture_frame(&self, name: &str, rgb: &vg360_engine::vg360_core::imageops::Rgb) {
+        if !self.links.iter().any(|(n, _)| n == name) {
+            return;
+        }
+        let mut g = lk(&self.capture);
+        let Some(c) = g.as_mut() else { return };
+        let now = crate::now();
+        if c.next.get(name).is_some_and(|&t| now < t) {
+            return;
+        }
+        let fr = c.frames.entry(name.to_string()).or_default();
+        if fr.len() >= self.runs.snapshots || rgb.data.len() != rgb.w * rgb.h * 3 {
+            return;
+        }
+        if c.size.get(name).is_some_and(|&s| s != (rgb.w, rgb.h)) {
+            return; // the stream changed size mid-run: keep the first size
+        }
+        c.size.insert(name.to_string(), (rgb.w, rgb.h));
+        let gray: Vec<u8> = rgb
+            .data
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|p| ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114 + 500) / 1000) as u8)
+            .collect();
+        let d = self.pending_dir().join(name);
+        let _ = std::fs::create_dir_all(&d);
+        if let Some(img) = image::GrayImage::from_raw(rgb.w as u32, rgb.h as u32, gray.clone()) {
+            let _ = img.save(d.join(format!("frame_{:02}.png", fr.len())));
+        }
+        fr.push(gray);
+        c.next.insert(name.to_string(), now + self.runs.snapshot_every_s);
+        let n = fr.len();
+        drop(g);
+        if let Some(r) = lk(&self.run).as_mut() {
+            r.captured.insert(name.to_string(), n);
+            self.save_run(r);
+        }
+    }
+
+    /// When every linked camera has its snapshots: the frames by calibration id, and the run moves to
+    /// `calibrating` (the caller calibrates them off the frame loop).
+    pub fn take_captured(&self) -> Option<BTreeMap<String, vg360_calib::calibrate::Frames>> {
+        let mut g = lk(&self.capture);
+        let c = g.as_ref()?;
+        if self.links.iter().any(|(n, _)| c.frames.get(n).map(|f| f.len()).unwrap_or(0) < self.runs.snapshots) {
+            return None;
+        }
+        let c = g.take()?;
+        drop(g);
+        let mut out = BTreeMap::new();
+        for (name, id) in &self.links {
+            let (w, h) = c.size[name];
+            out.insert(id.clone(), vg360_calib::calibrate::Frames { w, h, frames: c.frames[name].clone() });
+        }
+        if let Some(r) = lk(&self.run).as_mut() {
+            r.phase = "calibrating".into();
+            r.message = "calibrating: vanishing points, lens, AprilTag bundle adjustment, GA alignment, coverage".into();
+            self.save_run(r);
+        }
+        Some(out)
+    }
+
+    /// The GA drawing: a `vg360.ga-deck/v1` JSON (or, with the vectoriser, a raster sheet).
+    pub fn load_ga(&self) -> Result<Value, String> {
+        let ga_p = self.runs.ga.as_ref().ok_or("no GA drawing ([calibration] ga)")?;
+        let ext = ga_p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if ["png", "jpg", "jpeg", "tif", "tiff", "bmp"].contains(&ext.as_str()) {
+            // a raster sheet: vectorised here with the mast marks, tags and zones of ga_mounts
+            let mp = self
+                .runs
+                .ga_mounts
+                .as_ref()
+                .ok_or("a raster GA drawing needs [calibration] ga_mounts (mast marks and AprilTags)")?;
+            let inp = vg360_calib::vectorise::SheetInputs::from_json(
+                &serde_json::from_str(&std::fs::read_to_string(mp).map_err(|e| format!("{}: {e}", mp.display()))?)
+                    .map_err(|e| format!("{}: {e}", mp.display()))?,
+            )?;
+            let img = image::open(ga_p).map_err(|e| format!("{}: {e}", ga_p.display()))?.to_luma8();
+            let (w, h) = (img.width() as usize, img.height() as usize);
+            let plan = vg360_calib::vectorise::vectorise(img.as_raw(), w, h, &Default::default())?;
+            let ga = vg360_calib::vectorise::ga_json(&plan, &inp);
+            let _ = std::fs::create_dir_all(&self.dir);
+            let _ =
+                std::fs::write(self.dir.join("ga_deck_vectorised.json"), serde_json::to_string_pretty(&ga).unwrap_or_default());
+            let _ =
+                vg360_calib::vectorise::check_image(img.as_raw(), w, h, &plan, Some(&inp)).save(self.dir.join("ga_check.png"));
+            return Ok(ga);
+        }
+        serde_json::from_str(&std::fs::read_to_string(ga_p).map_err(|e| format!("{}: {e}", ga_p.display()))?)
+            .map_err(|e| format!("{}: {e}", ga_p.display()))
+    }
+
+    /// Calibrate a run's snapshots (by calibration id): previous results and these snapshots go to
+    /// `dir/history/<time>/`, the new results are written to `dir` and adopted (see [`Self::adopt`]).
+    /// Returns the summary lines and the site cameras whose calibration changed or was dropped. On an
+    /// error the current calibration is untouched.
+    pub fn calibrate(
+        &self,
+        mut frames: BTreeMap<String, vg360_calib::calibrate::Frames>,
+    ) -> Result<(Vec<String>, Vec<String>), String> {
+        let ga = self.load_ga()?;
+        // the decoder may scale the stream ([decode] width/height); the GA's camera_mounts give each
+        // camera's native size: scale the snapshots back so focal lengths and tag sizes are native
+        let mut lines = vec![];
+        for m in ga["camera_mounts"].as_array().into_iter().flatten() {
+            let (Some(id), Some(w), Some(h)) =
+                (m["camera_id"].as_str(), m["image_size"][0].as_u64(), m["image_size"][1].as_u64())
+            else {
+                continue;
+            };
+            if let Some(fr) = frames.get_mut(id) {
+                if (fr.w as u64, fr.h as u64) != (w, h) {
+                    lines.push(format!("{id}: snapshots {}×{} scaled to the GA's {w}×{h}", fr.w, fr.h));
+                    for g in fr.frames.iter_mut() {
+                        let img =
+                            image::GrayImage::from_raw(fr.w as u32, fr.h as u32, std::mem::take(g)).ok_or("bad snapshot")?;
+                        *g = image::imageops::resize(&img, w as u32, h as u32, image::imageops::FilterType::Triangle).into_raw();
+                    }
+                    (fr.w, fr.h) = (w as usize, h as usize);
+                }
+            }
+        }
+        // keep the snapshots first, so a failed run can be repeated offline (vg360-calib calibrate --frames ...)
+        let hist = self.dir.join("history").join(now_iso().replace(':', "-"));
+        for (id, fr) in &frames {
+            let d = hist.join("snapshots").join(id);
+            std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+            for (i, g) in fr.frames.iter().enumerate() {
+                if let Some(img) = image::GrayImage::from_raw(fr.w as u32, fr.h as u32, g.clone()) {
+                    let _ = img.save(d.join(format!("frame_{i:02}.png")));
+                }
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let s = vg360_calib::site::calibrate_site(&ga, &frames, &vg360_calib::site::Options::default()).map_err(|e| {
+            format!("{e} (snapshots kept in {}; the current calibration is unchanged)", hist.join("snapshots").display())
+        })?;
+        for f in std::fs::read_dir(&self.dir).map_err(|e| e.to_string())?.flatten() {
+            let (p, n) = (f.path(), f.file_name().to_string_lossy().to_string());
+            let ours = n == "twin_cameras.json"
+                || n == "report.json"
+                || n == "deck_coverage.svg"
+                || ((n.starts_with("overlay_") || n.starts_with("reference_")) && n.ends_with(".png"));
+            if p.is_file() && ours {
+                let _ = std::fs::rename(&p, hist.join(&n));
+            }
+        }
+        lines.extend(vg360_calib::site::write_outputs(&s, &self.dir)?);
+        lines.push(format!(
+            "{:.1} s; previous results and these snapshots kept in {}",
+            t0.elapsed().as_secs_f64(),
+            hist.display()
+        ));
+        let who = lk(&self.run).as_ref().map(|r| r.started_by.clone()).unwrap_or_else(|| "vg360-calib".into());
+        let changed = self.adopt(&who)?;
+        Ok((lines, changed))
+    }
+
+    /// Adopt `twin_cameras.json` as it is now in `dir` after a run by `who`: a camera whose record,
+    /// reference or overlay changed gets the new model and monitor and is PROPOSED by `who` (not
+    /// confirmed; NEEDS_REVIEW records are never pending); a camera missing from the file is dropped
+    /// from calibration management. Returns the site cameras that changed.
+    pub fn adopt(&self, who: &str) -> Result<Vec<String>, String> {
+        let v = read_twin(&self.dir)?;
+        let bounds = deck_bounds(&v);
+        let mut changed = vec![];
+        for (name, id) in &self.links {
+            if v["cameras"][id].is_null() {
+                let removed = self.cams().remove(name).is_some();
+                lk(&self.uncalibrated).insert(
+                    name.clone(),
+                    (
+                        id.clone(),
+                        "not in the latest calibration run (no tag linked it to the other cameras): calibrate again".into(),
+                    ),
+                );
+                if removed {
+                    changed.push(name.clone());
+                }
+                continue;
+            }
+            let l = load_camera(&self.dir, &v, name, id, &self.model, bounds, self.tol_m)?;
+            let review = needs_review(&l.record);
+            let fresh = |lc: Lifecycle| Persisted {
+                lifecycle: Some(if review { Lifecycle { pending: false, ..lc } } else { lc.step(Ev::Propose) }),
+                proposed_by: (!review).then(|| who.to_string()),
+                proposed_at: (!review).then(now_iso),
+                confirmed_by: None,
+                confirmed_at: None,
+                record_sha256: Some(l.record_sha.clone()),
+                overlay_sha256: l.overlay_sha.clone(),
+                reference_sha256: l.reference_sha.clone(),
+            };
+            let mut g = self.cams();
+            match g.get_mut(name) {
+                Some(c) => {
+                    if c.p.record_sha256.as_deref() == Some(&l.record_sha)
+                        && c.p.reference_sha256 == l.reference_sha
+                        && c.p.overlay_sha256 == l.overlay_sha
+                    {
+                        continue;
+                    }
+                    c.p = fresh(lifecycle(&c.p));
+                    c.record = l.record;
+                    c.cam = l.cam;
+                    c.lens = l.lens;
+                    c.monitor = l.monitor;
+                    c.unmonitored = l.unmonitored;
+                    c.busy = false;
+                    c.generation += 1;
+                    c.next_check = 0.0;
+                    c.last = None;
+                    c.lens_status = "OK".into();
+                }
+                None => {
+                    g.insert(
+                        name.clone(),
+                        CalCamera {
+                            id: id.clone(),
+                            p: fresh(Lifecycle { state: CalState::Invalid, pending: false }),
+                            record: l.record,
+                            cam: l.cam,
+                            lens: l.lens,
+                            last: None,
+                            unmonitored: l.unmonitored,
+                            monitor: l.monitor,
+                            busy: false,
+                            generation: 0,
+                            next_check: 0.0,
+                            lens_status: "OK".into(),
+                        },
+                    );
+                    drop(g);
+                    lk(&self.uncalibrated).remove(name);
+                }
+            }
+            changed.push(name.clone());
+        }
+        *lk(&self.site) = v["site"].clone();
+        *lk(&self.report) = v["report"].clone();
+        self.save();
+        Ok(changed)
+    }
+
+    pub fn finish_run(&self, r: &Result<(Vec<String>, Vec<String>), String>) {
+        if let Some(run) = lk(&self.run).as_mut() {
+            run.finished_at = Some(now_iso());
+            match r {
+                Ok((lines, changed)) => {
+                    run.phase = "done".into();
+                    run.message = format!(
+                        "{} | proposed by {} (another engineer must confirm): {}",
+                        lines.join(" | "),
+                        run.started_by,
+                        if changed.is_empty() { "nothing changed".into() } else { changed.join(", ") }
+                    );
+                }
+                Err(e) => {
+                    run.phase = "failed".into();
+                    run.message = e.clone();
+                }
+            }
+            self.save_run(run);
+        }
+        // the snapshots are in history/ now (calibrate keeps them, failed or not)
+        let _ = std::fs::remove_dir_all(self.pending_dir());
+    }
+
+    /// After a restart: show the last run, and continue one that was capturing or calibrating from the
+    /// snapshots already on disk (one that had all its snapshots is calibrated again at the next frame).
+    fn resume_run(&self) {
+        let Some(mut r) = std::fs::read_to_string(self.run_file()).ok().and_then(|t| serde_json::from_str::<Run>(&t).ok()) else {
+            return;
+        };
+        if self.runs.ga.is_some() && (r.phase == "capturing" || r.phase == "calibrating") {
+            let (mut frames, mut size) = (BTreeMap::new(), BTreeMap::new());
+            for (name, _) in &self.links {
+                let mut v = vec![];
+                let mut files: Vec<PathBuf> = std::fs::read_dir(self.pending_dir().join(name))
+                    .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "png")).collect())
+                    .unwrap_or_default();
+                files.sort();
+                for f in files.into_iter().take(self.runs.snapshots) {
+                    if let Ok(img) = image::open(&f) {
+                        let g = img.to_luma8();
+                        let sz = (g.width() as usize, g.height() as usize);
+                        if *size.entry(name.clone()).or_insert(sz) == sz {
+                            v.push(g.into_raw());
+                        }
+                    }
+                }
+                r.captured.insert(name.clone(), v.len());
+                frames.insert(name.clone(), v);
+            }
+            let kept: usize = frames.values().map(|v| v.len()).sum();
+            r.phase = "capturing".into();
+            r.message = format!(
+                "resumed after a restart at {} with {kept} snapshot(s) kept; taking the rest ({} per camera, {} s apart)",
+                now_iso(),
+                self.runs.snapshots,
+                self.runs.snapshot_every_s
+            );
+            *lk(&self.capture) = Some(Capture { frames, size, next: BTreeMap::new() });
+            self.save_run(&r);
+        } else if r.phase == "capturing" || r.phase == "calibrating" {
+            r.phase = "failed".into();
+            r.message = "interrupted by a restart, and in-app runs are off ([calibration] ga is not set)".into();
+        }
+        *lk(&self.run) = Some(r);
     }
 }
 
@@ -694,12 +1311,92 @@ mod tests {
     }
 
     fn load(dir: &Path, state: &Path) -> Calibrations {
-        Calibrations::load(dir, None, &links(), state, 1.0, 0.10).unwrap()
+        Calibrations::load(dir, None, &links(), state, 1.0, 0.10, RunSettings::default()).unwrap()
     }
 
     fn rgb(img: &image::GrayImage) -> Rgb {
         let data = img.pixels().flat_map(|p| [p.0[0]; 3]).collect();
         Rgb { w: img.width() as usize, h: img.height() as usize, data }
+    }
+
+    #[test]
+    fn rigid_2d_recovers_a_plan_rotation_and_shift() {
+        let (th, tx, ty) = (0.3f64, 12.5, -4.0);
+        let a = [[0.0, 0.0], [30.0, 2.0], [14.0, 20.0], [-3.0, 9.0]];
+        let b: Vec<[f64; 2]> =
+            a.iter().map(|p| [th.cos() * p[0] - th.sin() * p[1] + tx, th.sin() * p[0] + th.cos() * p[1] + ty]).collect();
+        let x = rigid_2d(&a, &b);
+        assert!((x[0] - th).abs() < 1e-9 && (x[1] - tx).abs() < 1e-9 && (x[2] - ty).abs() < 1e-9, "{x:?}");
+        let al = TwinAlign {
+            cameras: vec![],
+            rotation_deg: 0.0,
+            shift_m: [0.0; 2],
+            residual_m: 0.0,
+            residual_identity_m: 0.0,
+            ok: true,
+            note: String::new(),
+            xf: x,
+        };
+        for (p, q) in a.iter().zip(&b) {
+            let r = al.apply(*p);
+            assert!((r[0] - q[0]).hypot(r[1] - q[1]) < 1e-9);
+        }
+        // one point: no rotation (only the identity is checked)
+        assert_eq!(rigid_2d(&a[..1], &b[..1])[0], 0.0);
+    }
+
+    /// In-app runs: before any run a linked camera is "not calibrated" (alerts muted); a run's results
+    /// are proposed by the engineer who started it, so that engineer cannot confirm them; a camera that a
+    /// later run leaves out is dropped from calibration management.
+    #[test]
+    fn calibration_runs_adopt_results_under_four_eyes() {
+        let root = std::env::temp_dir().join(format!("vg360-calib-test-runs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dir, state) = (root.join("calib"), root.join("state"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runs = RunSettings { ga: Some(root.join("ga.json")), snapshots: 3, snapshot_every_s: 0.0, ..Default::default() };
+        let c = Calibrations::load(&dir, None, &links(), &state, 1.0, 0.1, runs.clone()).unwrap();
+        assert!(c.cams().is_empty());
+        let (ok, why) = c.zone_ok("S1").unwrap();
+        assert!(!ok && why.contains("not calibrated"), "{why}");
+        // a run by omar writes its results
+        c.start_run("omar").unwrap();
+        assert!(c.start_run("omar").is_err(), "one run at a time");
+        for _ in 0..3 {
+            c.capture_frame("S1", &rgb(&scene(0)));
+        }
+        let frames = c.take_captured().expect("3 snapshots");
+        assert_eq!(frames["CAM-01"].frames.len(), 3);
+        write_twin(&dir, record("CAM-01", 0.0, "PROPOSED"), None);
+        scene(0).save(dir.join("reference_CAM-01.png")).unwrap();
+        scene(0).save(dir.join("overlay_CAM-01.png")).unwrap();
+        let changed = c.adopt("omar").unwrap();
+        assert_eq!(changed, vec!["S1".to_string()]);
+        c.finish_run(&Ok((vec![], changed)));
+        assert_eq!(c.run.lock().unwrap().as_ref().unwrap().phase, "done");
+        assert!(c.uncalibrated.lock().unwrap().is_empty());
+        assert_eq!(c.cams()["S1"].p.proposed_by.as_deref(), Some("omar"));
+        assert!(c.confirm("S1", "omar").is_err(), "four eyes");
+        c.confirm("S1", "ana").unwrap();
+        assert!(c.zone_ok("S1").unwrap().0);
+        // the same files again: nothing changes, the confirmation stays
+        assert!(c.adopt("omar").unwrap().is_empty());
+        assert!(c.zone_ok("S1").unwrap().0);
+        // a run that cannot place the camera: dropped, alerts muted again
+        let v = json!({"schema": "vg360.twin-cameras/v1", "site": null, "cameras": {}, "report": null});
+        std::fs::write(dir.join("twin_cameras.json"), v.to_string()).unwrap();
+        assert_eq!(c.adopt("omar").unwrap(), vec!["S1".to_string()]);
+        assert!(c.cams().is_empty() && !c.zone_ok("S1").unwrap().0);
+        // a restart in the middle of a capture resumes it with the snapshots on disk
+        c.start_run("omar").unwrap();
+        c.capture_frame("S1", &rgb(&scene(0)));
+        drop(c);
+        let c2 = Calibrations::load(&dir, None, &links(), &state, 1.0, 0.1, runs).unwrap();
+        let r = c2.run.lock().unwrap().clone().unwrap();
+        assert_eq!((r.phase.as_str(), r.captured["S1"]), ("capturing", 1), "{}", r.message);
+        // without a GA drawing a missing twin_cameras.json is still an error
+        let _ = std::fs::remove_file(dir.join("twin_cameras.json"));
+        assert!(Calibrations::load(&dir, None, &links(), &state, 1.0, 0.1, RunSettings::default()).is_err());
     }
 
     #[test]
@@ -816,7 +1513,7 @@ mod tests {
         let e = cam_from_record(&with_distortion(json!({"model": "radial", "k1": "x", "k2": 0.0}))).unwrap_err();
         assert!(e.contains("k1"), "{e}");
         let (dir, state) = setup("badlens", with_distortion(json!({"model": "tangential"})));
-        let e = Calibrations::load(&dir, None, &links(), &state, 1.0, 0.1).err().unwrap();
+        let e = Calibrations::load(&dir, None, &links(), &state, 1.0, 0.1, RunSettings::default()).err().unwrap();
         assert!(e.contains("calibration CAM-01") && e.contains("tangential"), "{e}");
     }
 
@@ -877,7 +1574,7 @@ mod tests {
         }
         // and load() refuses the record with the reason
         let (dir, state) = setup("badr", r);
-        let e = Calibrations::load(&dir, None, &links(), &state, 1.0, 0.1).err().unwrap();
+        let e = Calibrations::load(&dir, None, &links(), &state, 1.0, 0.1, RunSettings::default()).err().unwrap();
         assert!(e.contains("calibration CAM-01") && e.contains("R_world_to_camera"), "{e}");
     }
 
