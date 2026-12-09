@@ -33,6 +33,7 @@ mod calib;
 mod console;
 mod evidence;
 mod gate;
+mod health;
 mod live;
 #[cfg(feature = "cameras")]
 mod site;
