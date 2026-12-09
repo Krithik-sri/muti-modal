@@ -22,3 +22,11 @@
 | A camera shows **Compensated** | a small knock; analytics continue | re-aim it when convenient |
 | A camera card stays empty | the stream is unreachable or stalled | check `GET /v1/cameras` health, the camera's address and credentials; sources reconnect with backoff |
 | Many smoke or fire alerts on steam or flare light | the model sees them as smoke or fire | report the incident ids; keep the rule in shadow (`[alerts] shadow`) until it is retrained and revalidated |
+
+## Windows: DLL search order
+
+On Windows, the server loads GStreamer and OpenVINO DLLs from `PATH`. Put GStreamer's `bin` directory and
+OpenVINO's `libs` directory **first** on `PATH`, before anything else. If they are appended to the end, another
+DLL with the same name (from an older install, or another program) can be found first, and the server then
+exits with status `0xC0000139` (entry point not found) at start-up. Check the order with `where <dll-name>` when
+this happens, and move the GStreamer and OpenVINO entries to the front.

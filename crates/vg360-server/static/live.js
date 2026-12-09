@@ -8,7 +8,25 @@
   const tiles = {};
   document.querySelectorAll("[data-cam]").forEach((el) => (tiles[el.dataset.cam] = el));
 
+  // calibration health: pill + (when NEEDS_ASSISTANCE) detail and next step; text only, never innerHTML
+  function health(cam, h) {
+    if (!h) return;
+    document.querySelectorAll("[data-health-cam]").forEach((el) => {
+      if (el.dataset.healthCam !== cam) return;
+      let pill = el.querySelector("[data-health-pill]");
+      if (!pill) { pill = document.createElement("span"); pill.setAttribute("data-health-pill", ""); el.prepend(pill); }
+      pill.className = "pill " + (h.health === "OK" ? "ok" : h.health === "AUTO_CORRECTING" ? "warn" : "bad");
+      pill.textContent = h.health + (h.reason ? " · " + h.reason : "");
+      let note = el.querySelector("[data-health-note]");
+      if (h.health === "NEEDS_ASSISTANCE") {
+        if (!note) { note = document.createElement("div"); note.className = "note"; note.setAttribute("data-health-note", ""); el.append(note); }
+        note.textContent = (h.detail || "") + " Next step: " + (h.next_step || "");
+      } else if (note) note.remove();
+    });
+  }
+
   function frame(m) {
+    if (m.latest && m.health) health(m.latest.camera, m.health);
     const l = m.latest; if (!l) return;
     const el = tiles[l.camera]; if (!el) return;
     const img = el.querySelector("img.lv");
@@ -56,7 +74,7 @@
     const s = JSON.parse(e.data);
     if (st) { st.textContent = s.cameras.length ? "streaming" : "idle"; st.className = "pill " + (s.cameras.length ? "ok" : "warn"); }
     if (feed) { feed.innerHTML = ""; s.alerts.slice().reverse().forEach(alert); }
-    s.cameras.forEach((c) => c.latest && frame(c));
+    s.cameras.forEach((c) => { health(c.id, c.health); if (c.latest) frame(c); });
   });
   es.addEventListener("frame", (e) => frame(JSON.parse(e.data)));
   es.addEventListener("alert", (e) => alert(JSON.parse(e.data)));

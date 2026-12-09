@@ -36,6 +36,8 @@ pub struct CamLive {
     pub frames: u64,
     pub fps: f64,
     pub error: Option<String>,
+    /// the calibration-health verdict (`health::Status` as JSON)
+    pub health: Option<Value>,
     pub size: (usize, usize),
     last_push: Option<Instant>,
     last_frame: Option<Instant>,
@@ -81,6 +83,7 @@ impl Live {
             frames: 0,
             fps: 0.0,
             error: None,
+            health: None,
             size: (768, 448),
             last_push: None,
             last_frame: None,
@@ -92,7 +95,7 @@ impl Live {
         let sig = crate::rd(&self.signals);
         json!({
             "cameras": cams.iter().map(|(id, c)| json!({"id": id, "label": c.source, "source": c.source, "frames": c.frames,
-                "w": c.size.0, "h": c.size.1, "fisheye": false, "fps": c.fps, "error": c.error, "latest": c.summary})).collect::<Vec<_>>(),
+                "w": c.size.0, "h": c.size.1, "fisheye": false, "fps": c.fps, "error": c.error, "health": c.health, "latest": c.summary})).collect::<Vec<_>>(),
             "alerts": crate::rd(&self.alerts).iter().cloned().collect::<Vec<_>>(),
             "signals": {"suspended_load": sig.suspended_load, "active": sig.active},
         })
@@ -102,6 +105,24 @@ impl Live {
         if let Some(c) = crate::wr(&self.cams).get_mut(camera) {
             c.error = Some(e.to_string());
         }
+    }
+
+    /// The camera's calibration-health verdict; sent to console clients with the next frame and in `hello`.
+    pub fn set_health(&self, camera: &str, h: Value) {
+        let mut cams = crate::wr(&self.cams);
+        let c = cams.entry(camera.to_string()).or_insert(CamLive {
+            source: "pushed over /v1/chat/completions".into(),
+            summary: None,
+            jpeg: None,
+            frames: 0,
+            fps: 0.0,
+            error: None,
+            health: None,
+            size: (768, 448),
+            last_push: None,
+            last_frame: None,
+        });
+        c.health = Some(h);
     }
 
     /// One analysed frame (the engine's result as JSON, the frame it was computed on).
@@ -114,6 +135,7 @@ impl Live {
             frames: 0,
             fps: 0.0,
             error: None,
+            health: None,
             size: (rgb.w, rgb.h),
             last_push: None,
             last_frame: None,
@@ -132,7 +154,7 @@ impl Live {
         if c.last_push.is_none_or(|t| now.duration_since(t).as_secs_f64() >= 0.25) {
             c.last_push = Some(now);
             c.jpeg = Some(Arc::new(jpeg(rgb, 75)));
-            let _ = self.tx.send(("frame".into(), json!({"fps": c.fps, "latest": s}).to_string()));
+            let _ = self.tx.send(("frame".into(), json!({"fps": c.fps, "latest": s, "health": c.health}).to_string()));
         }
     }
 

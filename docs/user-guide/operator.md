@@ -10,6 +10,7 @@ guard references). Your administrator creates accounts (see the [Administrator g
 - [Live](#live)
 - [Responding to an alert](#responding-to-an-alert)
 - [Camera-guard alarms: when a camera is moved](#camera-guard-alarms-when-a-camera-is-moved)
+- [Calibration health](#calibration-health)
 - [Site signals](#site-signals)
 - [Rules & evidence](#rules--evidence)
 - [What a viewer sees](#what-a-viewer-sees)
@@ -150,6 +151,25 @@ What to do:
    **re-capture guard reference** on Live. The current view then becomes the new reference. The change is
    recorded in the evidence log with your name. Tell the engineer, because zones drawn in the image may need
    redrawing.
+
+## Calibration health
+
+Each camera has a health pill on **Overview**, **Calibration** and **Live**: `OK`, `AUTO_CORRECTING`, or
+`NEEDS_ASSISTANCE` followed by a reason such as `MOVED_TOO_FAR`. `AUTO_CORRECTING` needs no action: the system
+is handling it. When a camera needs assistance, the pill's note on the Calibration page gives what happened
+and the next step.
+
+When any camera needs assistance, a red banner on **Overview** and **Calibration** reads *N cameras need manual
+assistance*, with the camera names and a link to the calibration page.
+
+What to do:
+
+1. Read the next step on the pill's note, and follow it if it is something you can do, such as cleaning the
+   lens or checking the camera's cable.
+2. Otherwise, or if the next step is a calibration step, call an engineer. Keep treating that camera's area as
+   unwatched until its pill returns to `OK` or `AUTO_CORRECTING`, as with a camera-guard alarm.
+
+Operators do not confirm calibrations. Only an engineer can (see [Camera calibration](calibration.md#calibration-health)).
 
 ## Site signals
 

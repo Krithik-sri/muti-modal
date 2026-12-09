@@ -17,6 +17,7 @@ Every request needs a credential:
 | `/v1/chat/completions` | POST | API key, or operator and above |
 | `/v1/models`, `/v1/cameras` | GET | API key, or viewer and above |
 | `/api/live`, `/api/live/events`, `/api/live/<camera>/frame.jpg`, `/api/evidence/<incident>/snapshot.jpg` | GET | viewer and above (session) |
+| `/api/health` | GET | viewer and above (session): each camera's calibration-health verdict |
 | `/api/signals`, `/api/cameras/<camera>/reference` | POST | operator and above (session) |
 | `/api/twin` | GET / POST | viewer / engineer (session) |
 | `/api/calibration` | GET | viewer and above (session): per calibrated camera its lifecycle, whether the tamper monitor watches it, the last check, and the run's `ga_skipped` |
@@ -97,3 +98,34 @@ An alert from `runtime_events` sounds only if its rule is armed. The console and
 - `frame`: per camera, at most 4 Hz;
 - `alert`: with `armed`, the incident id and the snapshot SHA-256;
 - `signals`.
+
+Each camera in `GET /api/live` (under `cameras`) and the payload of its `frame` event carry a `health` field:
+the camera's calibration-health verdict (see [Calibration health](calibration.md#calibration-health)), or null
+until the first verdict. The `frame` event payload is `{"fps", "latest", "health"}`.
+
+## Calibration health
+
+`GET /api/health` (session, viewer and above) returns every camera's verdict, keyed by camera name. A camera
+with no verdict yet is absent.
+
+```json
+{
+  "cameras": {
+    "RIG7-CAM03": {"health": "OK", "reason": null, "detail": "", "next_step": ""},
+    "RIG7-CAM05": {
+      "health": "NEEDS_ASSISTANCE",
+      "reason": "MOVED_TOO_FAR",
+      "detail": "calibration INVALID: the camera moved",
+      "next_step": "re-run vg360-calib, then propose and confirm the new calibration"
+    }
+  }
+}
+```
+
+- `health`: `OK`, `AUTO_CORRECTING` or `NEEDS_ASSISTANCE`.
+- `reason`: one of `STREAM_DOWN`, `BLOCKED`, `VIEW_LOST`, `MOVED_TOO_FAR`, `NEEDS_REVIEW`, `NOT_CONFIRMED`,
+  `NOT_WATCHED`, `DEGRADED`, or null. Its meanings are in the [Calibration health](calibration.md#calibration-health) table.
+- `detail` and `next_step`: plain-words text for the console; empty for `OK`.
+
+`GET /v1/cameras` (API key, or viewer and above) lists each camera's `status` and its `calibration_health` with the
+same shape as one entry of `/api/health`.
