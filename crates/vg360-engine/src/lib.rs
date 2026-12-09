@@ -14,6 +14,7 @@ pub mod guard;
 pub mod lens;
 pub mod models;
 pub mod ov;
+pub mod phone;
 
 pub use camera::{deck_homography, CameraPipeline, CameraResult, CameraSite};
 pub use frame::{FramePipeline, FrameResult, Shared};

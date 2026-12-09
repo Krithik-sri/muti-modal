@@ -15,6 +15,7 @@
 //! * [`routing`] — Kleene three-valued routing: CERTAIN / DEFERRED per (rule, subject).
 //! * [`imageops`] — Pillow-identical bilinear resize, crops and windows.
 //! * [`motion`] — tile-delta motion and moved boxes.
+//! * [`phone`] — phone possession per person (YOLOMIT hands -> PPC crops) as scored-choice answers.
 //! * [`bundle`] — the exported model bundle.
 pub mod adapter;
 pub mod bundle;
@@ -25,6 +26,7 @@ pub mod fusion;
 pub mod geometry;
 pub mod imageops;
 pub mod motion;
+pub mod phone;
 pub mod routing;
 pub mod states;
 

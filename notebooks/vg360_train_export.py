@@ -29,6 +29,7 @@ import numpy as np
 QUICK = os.environ.get("NS_QUICK", "0") == "1"          # smoke-test mode
 RUN_CAMERA = os.environ.get("VG360_RUN_CAMERA", "1") == "1"   # section 14: camera-resolution cascade eval
 RUN_GEN = os.environ.get("VG360_RUN_GEN", "1") == "1"         # section 15: generalization vs one YOLOX (3 seeds, slow)
+PHONE = os.environ.get("VG360_PHONE", "1") == "1"             # 12i: bundle the phone-possession path (YOLOMIT hands + PPC)
 def _pip(*pk):
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", *pk], check=False)
 try:
@@ -2243,7 +2244,21 @@ EXTRA_RULES.append(_rule("FALL", {"id": 4, "name": "Working at Height"},
     _rb("VisionGuard raises a high person-down alert about the fallen-person when:",
         "the fallen-person is in the walkway for at least 2 seconds"),
     "fof(fall, axiom, ! [T, W, Z] : ( ( fall_pose(W) & walkway(Z) & ! [S] : (within(S, T, 2) => in(W, Z, S)) ) => alert(person_down, high, W, T) ))."))
+# Phone possession in a restricted area (IOGP LSR 8). Its `hold` facts come from the Rust camera pipeline's
+# scored-choice bridge (YOLOMIT wholebody28 hands -> PPC answers per person track, bundle.json `phone`), not from
+# this notebook's detector; the synthetic frames have no phones, so it is not scored here and stays in shadow
+# until a site validates it on its own footage (`vg360-server tune-scored`).
+EXTRA_RULES.append(_rule("PHONE_RA", {"id": 8, "name": "Work Authorisation"},
+    "If a worker is in a restricted-area and holds a phone for at least 3 seconds then VisionGuard raises a medium work-authorisation-alert for the worker.",
+    {"severity": "medium", "subject": "W", "type": "work-authorisation-alert"},
+    [_W, _RA, {"var": "P", "kind": "class", "noun": "phone", "detector": "phone", "human": False, "scope": "inner", "min_count": None}],
+    [{"type": "spatial", "relation": "in", "detector": "inside_polygon", "subject": "W", "object": "Z", "negated": False, "min_seconds": None},
+     {"type": "association", "relation": "hold", "detector": "hold_association", "subject": "W", "object": "P", "negated": False, "min_seconds": 3.0}],
+    _rb("VisionGuard raises a medium Work Authorisation alert (IOGP Life-Saving Rule 8) about the worker when:",
+        "the worker is in the restricted-area", "the worker is seen holding a phone for at least 3 seconds"),
+    "fof(phone_ra, axiom, ! [T, W, Z] : ( ( person(W) & restricted_area(Z) & in(W, Z, T) & ! [S] : (within(S, T, 3) => ? [P] : (phone(P) & hold(W, P, S))) ) => alert(work_authorisation, medium, W, T) ))."))
 DECK_ONLY_RULES = {"EDGE", "LIFT", "FALL"}
+SITE_SCORED_RULES = DECK_ONLY_RULES | {"PHONE_RA"}   # not scorable on the synthetic frames (no deck, falls or phones)
 for _rid, _noun, _sev in (("FIRE_DECK", "flame", "critical"), ("SMOKE_DECK", "smoke", "high")):
     EXTRA_RULES.append(_rule(_rid, {"id": 5, "name": "Hot Work"},
         f"If a {_noun} is in an exclusion-zone for at least 1 second then VisionGuard raises a {_sev} hot-work-alert for the {_noun}.",
@@ -2256,7 +2271,7 @@ for _rid, _noun, _sev in (("FIRE_DECK", "flame", "critical"), ("SMOKE_DECK", "sm
 _ids = {r["id"] for r in IOGP_RULES}
 MERGED_CFG = dict(IOGP_CFG, rules=IOGP_RULES + [r for r in EXTRA_RULES if r["id"] not in _ids])
 MERGED_RULES = MERGED_CFG["rules"]
-M_ALERTS = ALERTS + [r["id"] for r in EXTRA_RULES if r["id"] not in ALERTS and r["id"] not in DECK_ONLY_RULES]
+M_ALERTS = ALERTS + [r["id"] for r in EXTRA_RULES if r["id"] not in ALERTS and r["id"] not in SITE_SCORED_RULES]
 GEN_RULES = ["HELMET_RA", "NEAR_FORKLIFT", "VEST_RA", "FIRE_DECK", "SMOKE_DECK"]   # section 15 compares on these (the single model has no goggles)
 DECK_ZONES = [dict(id="Deck-All", zone="exclusion-zone"),   # whole frame; replace with site polygons / permit signal
               dict(id="Deck", zone="walkway")]               # the walkway a fallen person is on (FALL; facts from the Rust pose model)
@@ -2777,6 +2792,36 @@ for _k, _base in _files.items():
     for _ext in (".xml", ".bin"):
         shutil.copy(os.path.join(OUT, f"{_base}_{PREC[_k]}{_ext}"), os.path.join(BUNDLE_DIR, f"{_base}_{PREC[_k]}{_ext}"))
 json.dump(sanitize(MERGED_CFG), open(os.path.join(BUNDLE_DIR, "config.json"), "w"), indent=1)
+# ---- phone possession (PHONE_RA): YOLOMIT wholebody28 hands + PPC from PINTO0309/PPC's releases (MIT), pinned by
+#      SHA-256. The Rust camera pipeline runs the hand detector every `every` frames on the colour frame, PPC on
+#      2.5x hand crops, and gives the scored-choice bridge one answer per person (phone_in_hand / no_phone); a
+#      person with no visible hand gets none (the bridge holds the last confident answer for hold_seconds,
+#      then suppresses). tau 0.5 is PPC's own threshold until a site tunes it (`vg360-server tune-scored`).
+PHONE_MODELS = {"yolomit_t_wholebody28_1x3x480x640.onnx": "e6e303752f94163f6f96dcbb9f3713e695221327982711f206557935f728e581",
+                "ppc_s_48x48.onnx": "cb29a961e399612be776ae5dbb73e6f15081047241e9b53306f079cbae64d302"}
+PHONE_JSON = None
+if PHONE:
+    import hashlib, urllib.request
+    def _sha(p): return hashlib.sha256(open(p, "rb").read()).hexdigest()
+    for _f, _want in PHONE_MODELS.items():
+        _p = os.path.join(BUNDLE_DIR, _f)
+        if not os.path.exists(_p) or _sha(_p) != _want:
+            urllib.request.urlretrieve(f"https://github.com/PINTO0309/PPC/releases/download/onnx/{_f}", _p)
+        assert _sha(_p) == _want, f"{_f}: SHA-256 {_sha(_p)} is not the pinned {_want}"
+    _phone_every = CCFG["ppe_every"]
+    json.dump(dict(schema="vg360-scored/v1",
+                   questions=[{"id": "phone", "relation": "hold", "class": "phone", "present": "phone_in_hand",
+                               "absent": "no_phone", "abstain": [], "min_confidence_bp": 5000,
+                               # the hand detector runs every `every` frames: hold a confident answer across the gap
+                               "hold_seconds": round(1.5 * _phone_every / CCFG["fps"], 3),
+                               "on_abstain": "suppress", "default_tau_bp": 5000}],
+                   bindings=[{"rule": "PHONE_RA", "question": "phone"}]),
+              open(os.path.join(BUNDLE_DIR, "scored.json"), "w"), indent=1)
+    PHONE_JSON = dict(hand_model="yolomit_t_wholebody28_1x3x480x640.onnx", hand_hw=[480, 640], classes=28, hand_class=23,
+                      hand_score=0.35, hand_nms_iou=0.45, ppc_model="ppc_s_48x48.onnx", ppc_hw=[48, 48],
+                      crop_expansion=2.5, every=_phone_every, scored="scored.json", question="phone",
+                      present="phone_in_hand", absent="no_phone", model_id="ppc_s_48x48", sha256=PHONE_MODELS)
+    print(f"phone path bundled: {list(PHONE_MODELS)} (hand detector every {_phone_every} frames)")
 os.makedirs(os.path.join(BUNDLE_DIR, "proofs"), exist_ok=True)      # the Lean files this run checked (per-run certificates)
 for _lf in ("NSYolox.lean", "AdapterCerts.lean", "RelCerts.lean", "MergedRouting.lean"):
     if os.path.exists(os.path.join(OUT, _lf)): shutil.copy(os.path.join(OUT, _lf), os.path.join(BUNDLE_DIR, "proofs", _lf))
@@ -2799,12 +2844,13 @@ BUNDLE_JSON = dict(
                 regions_margin=CCFG["regions_margin"], regions_full_share=CCFG["regions_full_share"],
                 ppe_every=CCFG["ppe_every"], tile_every=CCFG["tile_every"], tile_full_every=CCFG["tile_full_every"], zones=[]),
     config="config.json",
+    **({"phone": PHONE_JSON} if PHONE_JSON else {}),
     metrics=dict(precision=PREC, bench=BENCH, ppe_crop_mcc_test=MREP.get("ppe_crop_mcc_test"),
                  rules=MREP.get("rules"), lean=dict(ns=LEAN_REPORT.get("status"), routing=MREP["routing_lean"]["status"])))
 json.dump(sanitize(BUNDLE_JSON), open(os.path.join(BUNDLE_DIR, "bundle.json"), "w"), indent=1)
 # ---- validation.json: per-rule MCC on the held-out test (12g), for the Rust approval + MCC gate. A rule
 # raises alarms only when approved in iogp-editor (four-eyes) AND its MCC clears the floor of its severity
-# (critical 0.85 / high 0.75 / else 0.60). Deck-only rules (EDGE, LIFT, FALL) are not scored here.
+# (critical 0.85 / high 0.75 / else 0.60). Site-scored rules (EDGE, LIFT, FALL, PHONE_RA) are not scored here.
 def _tier(sev): return {"critical": ("P1", 0.85), "high": ("P2", 0.75)}.get(sev, ("P3", 0.60))
 _val = {}
 for _k in M_ALERTS:

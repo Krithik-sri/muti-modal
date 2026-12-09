@@ -4,6 +4,8 @@
 //!     vg360-server user add|key|list|remove --users users.json ...   # console logins and API keys
 //!     vg360-server frame --bundle bundle/ picture.png [--camera CAM-01] [--t 0.0]
 //!     vg360-server run --config site.toml          # read the cameras too (feature `cameras`, see site.rs)
+//!     vg360-server tune-scored --bundle bundle/ --labels review.jsonl [--write] [--validation FILE]
+//!                                                  # threshold of a scored-choice rule (PHONE_RA), see tune.rs
 //!
 //! POST /v1/chat/completions: the last user message's first `image_url` (a data: URL, PNG or JPEG) is
 //! the colour frame; body extras `camera` (default "CAM-SYN") and `t` (seconds; default: now). Pictures
@@ -34,6 +36,7 @@ mod gate;
 mod live;
 #[cfg(feature = "cameras")]
 mod site;
+mod tune;
 mod twin;
 
 use evidence::Evidence;
@@ -321,8 +324,16 @@ pub(crate) fn process(app: &App, rgb: &Rgb, camera: &str, t: f64, source: FrameS
                 .filter(|(ok, _)| !ok && app.gate.geometric(rule))
                 .map(|(_, why)| why);
             let armed = app.gate.armed(rule) && cal_block.is_none();
+            // scored-choice evidence (e.g. PPC's phone answer, threshold, decision path) behind this alert
+            let scored: Vec<&Value> = v["scored"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|s| s["rule"] == e["rule"] && s["track"] == e["subject"])
+                .collect();
             let extra = json!({"box": track.map(|o| o["box"].clone()), "deck_m": track.map(|o| o["deck_m"].clone()),
-                               "guard": guard["status"], "analytics": guard["mode"], "calibration_block": cal_block});
+                               "guard": guard["status"], "analytics": guard["mode"], "calibration_block": cal_block,
+                               "scored": (!scored.is_empty()).then_some(scored)});
             let (incident, sha) = app.evidence.incident(camera, e, extra, &jpg, armed);
             app.live.alert(
                 json!({"t": app.live.started.elapsed().as_secs_f64(), "rule": e["rule"], "camera": camera, "track": subject,
@@ -777,7 +788,7 @@ fn user_cmd(args: &[String]) -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "usage: vg360-server serve --bundle DIR (--users FILE | --no-auth) [--addr 0.0.0.0:8000] [--threads N] [--state DIR]\n                    [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--gate approval+mcc|mcc|off] [--validation FILE] [--rules-config FILE]\n       vg360-server user add|key|list|remove --users FILE [--name NAME] [--role ROLE ...]\n       vg360-server frame --bundle DIR IMAGE [--camera ID] [--t SECONDS]\n       vg360-server run --config site.toml   (built with the `cameras` feature)";
+    let usage = "usage: vg360-server serve --bundle DIR (--users FILE | --no-auth) [--addr 0.0.0.0:8000] [--threads N] [--state DIR]\n                    [--tls-cert PEM --tls-key PEM | --tls-self-signed] [--gate approval+mcc|mcc|off] [--validation FILE] [--rules-config FILE]\n       vg360-server user add|key|list|remove --users FILE [--name NAME] [--role ROLE ...]\n       vg360-server frame --bundle DIR IMAGE [--camera ID] [--t SECONDS]\n       vg360-server run --config site.toml   (built with the `cameras` feature)\n       vg360-server tune-scored --bundle DIR --labels FILE [--rule ID] [--question ID] [--holdout 0.3] [--seed 1] [--write] [--validation FILE]";
     let run = || -> Result<(), String> {
         match args.get(1).map(String::as_str) {
             Some("serve") => {
@@ -923,6 +934,7 @@ fn main() {
                 access::serve(router(app), &cfg.http.addr, tls)
             }
             Some("user") => user_cmd(&args),
+            Some("tune-scored") => tune::tune_cmd(&args),
             Some("frame") => {
                 let mut eng = load(&args)?;
                 let path = args

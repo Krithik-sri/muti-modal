@@ -1,5 +1,5 @@
-//! One OpenVINO model (IR `.xml` + `.bin`, dynamic batch, NCHW f32), compiled for the CPU with the
-//! latency hint — the notebook's `core.compile_model(m, "CPU", {"PERFORMANCE_HINT": "LATENCY"})`.
+//! One OpenVINO model (IR `.xml` + `.bin`, or an `.onnx` file read directly; NCHW f32), compiled for the CPU
+//! with the latency hint — the notebook's `core.compile_model(m, "CPU", {"PERFORMANCE_HINT": "LATENCY"})`.
 use openvino::{Core, DeviceType, ElementType, InferRequest, RwPropertyKey, Shape, Tensor};
 use std::path::Path;
 
@@ -23,7 +23,12 @@ impl OvModel {
     pub fn load(path: impl AsRef<Path>, chw: (usize, usize, usize), threads: Option<usize>) -> Result<OvModel> {
         let path = path.as_ref();
         let xml = path.to_str().ok_or("model path is not UTF-8")?;
-        let bin = xml.trim_end_matches(".xml").to_string() + ".bin";
+        // ONNX carries its weights; OpenVINO reads it with an empty weights path
+        let bin = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("onnx")) {
+            String::new()
+        } else {
+            xml.trim_end_matches(".xml").to_string() + ".bin"
+        };
         let mut core = Core::new().map_err(ov)?;
         let model = core.read_model_from_file(xml, &bin).map_err(|e| format!("{xml}: {}", ov(e)))?;
         let cpu = DeviceType::CPU;

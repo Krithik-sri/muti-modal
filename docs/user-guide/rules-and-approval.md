@@ -71,6 +71,11 @@ the evidence log at every start (`rule-gate`), so you can always show which rule
 
    The training notebook writes one of these into the bundle automatically, with the per-rule MCC of the
    whole system on its synthetic held-out test.
+
+   Rules the notebook cannot score (EDGE, LIFT, FALL, PHONE_RA) have no entry until a site adds one. For
+   `PHONE_RA`, `vg360-server tune-scored --labels review.jsonl --validation validation.json` tunes the
+   phone threshold on part of your labelled clips and records the MCC measured on the rest (see the
+   README, *Phone possession: threshold and validation*).
 4. **Deploy**: the administrator points `[rules] config` at the new export and `[rules] validation` at the
    scores (see the [Administrator guide](administrator.md#rules-and-the-gate)), then restarts the server.
    The Rules page shows the new state.
