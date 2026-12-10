@@ -112,6 +112,8 @@ pub struct Calibrations {
     pub capture_thread: Mutex<()>,
     /// the last Rig Twin ↔ calibration plan-frame check (shown on the Calibration page)
     pub twin_align: Mutex<Value>,
+    /// when this process loaded the calibrations (unix s)
+    started_up: f64,
 }
 
 /// How a Rig Twin's plan relates to the calibration's (GA) plan frame, from the cameras that are both
@@ -164,6 +166,29 @@ pub struct RunSettings {
     pub snapshots: usize,
     pub snapshot_every_s: f64,
     pub twin_tol_m: f64,
+    /// scheduled runs every this many hours; None or 0: off
+    pub auto_every_h: Option<f64>,
+    /// no scheduled run in the first this many seconds after the server started
+    pub auto_quiet_s: f64,
+}
+
+impl RunSettings {
+    /// The schedule in hours, when it is on.
+    pub fn auto_h(&self) -> Option<f64> {
+        self.auto_every_h.filter(|h| *h > 0.0)
+    }
+}
+
+/// Whether a scheduled run should start now: never while one is active or in the quiet period after
+/// startup; at once when there has been no run; else when `every_h` hours passed since the last start.
+pub fn run_due(last_start: Option<f64>, now: f64, started_up: f64, every_h: f64, quiet_s: f64, active: bool) -> bool {
+    if active || now < started_up + quiet_s {
+        return false;
+    }
+    match last_start {
+        None => true,
+        Some(t) => now >= t + every_h * 3600.0,
+    }
 }
 
 /// A calibration run started from the console.
@@ -651,6 +676,7 @@ impl Calibrations {
             next_epoch: AtomicU64::new(1),
             capture_thread: Mutex::new(()),
             twin_align: Mutex::new(Value::Null),
+            started_up: crate::now(),
         };
         c.save();
         c.resume_run();
@@ -1148,6 +1174,40 @@ impl Calibrations {
         Ok(v)
     }
 
+    /// Whether a run is capturing or calibrating.
+    pub fn run_active(&self) -> bool {
+        lk(&self.run).as_ref().is_some_and(|r| r.phase == "capturing" || r.phase == "calibrating")
+    }
+
+    /// The newest run's start (any kind), unix s.
+    fn last_run_start(&self) -> Option<f64> {
+        self.runs().first().and_then(|r| parse_iso(&r.started_at))
+    }
+
+    /// Whether the schedule says a run should start at `now`.
+    pub fn auto_due(&self, now: f64) -> bool {
+        match self.runs.auto_h() {
+            Some(h) => run_due(self.last_run_start(), now, self.started_up, h, self.runs.auto_quiet_s, self.run_active()),
+            None => false,
+        }
+    }
+
+    /// When the next scheduled run is due (unix s), for the console; None when the schedule is off.
+    pub fn next_auto_run(&self, _now: f64) -> Option<f64> {
+        let h = self.runs.auto_h()?;
+        let quiet_end = self.started_up + self.runs.auto_quiet_s;
+        let t = match self.last_run_start() {
+            None => quiet_end,
+            Some(t) => (t + h * 3600.0).max(quiet_end),
+        };
+        Some(t)
+    }
+
+    /// (site camera, calibration id) of every linked camera.
+    pub fn link_ids(&self) -> &[(String, String)] {
+        &self.links
+    }
+
     pub fn cancel_run(&self) {
         *lk(&self.capture) = None;
         let mut run = lk(&self.run);
@@ -1616,7 +1676,6 @@ impl Calibrations {
     /// Make the results of a staged run the current ones: they are checked against the run's manifest,
     /// the current results go to `history/<time>/`, and the cameras are adopted as PROPOSED by `who`
     /// (another engineer confirms). Returns the site cameras that changed.
-    #[allow(dead_code)] // wired to the console/API by a later task
     pub fn promote(&self, id: &str, who: &str) -> Result<Vec<String>, String> {
         Ok(self.promote_inner(id, who, true)?.0)
     }
@@ -1746,7 +1805,6 @@ impl Calibrations {
         v
     }
 
-    #[allow(dead_code)] // wired to the console/API by a later task
     pub fn run(&self, id: &str) -> Option<(Run, Value)> {
         let d = self.run_dir_of(id).ok()?;
         let r: Run = serde_json::from_str(&std::fs::read_to_string(d.join("run.json")).ok()?).ok()?;
@@ -1758,7 +1816,6 @@ impl Calibrations {
     }
 
     /// A file of a run: `name` is a top-level file, or `snapshots/<cam>/frame_NN.png`.
-    #[allow(dead_code)] // wired to the console/API by a later task
     pub fn run_file(&self, id: &str, name: &str) -> Option<PathBuf> {
         let plain =
             |s: &str| !s.is_empty() && !s.starts_with('.') && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
@@ -1986,6 +2043,21 @@ fn to_gray(rgb: &vg360_engine::vg360_core::imageops::Rgb, size: (u32, u32)) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_due_table() {
+        let (up, h, q) = (1000.0, 1.0, 300.0);
+        // quiet period after startup, and an active run, block everything
+        assert!(!run_due(None, 1200.0, up, h, q, false));
+        assert!(!run_due(None, 2000.0, up, h, q, true));
+        // no run yet, past the quiet period: due
+        assert!(run_due(None, 1300.0, up, h, q, false));
+        // last run 30 min ago, every 1 h: not due; 1 h ago: due
+        assert!(!run_due(Some(2000.0), 3800.0, up, h, q, false));
+        assert!(run_due(Some(2000.0), 5600.0, up, h, q, false));
+        // an old run but still quiet: not due
+        assert!(!run_due(Some(0.0), 1100.0, up, h, q, false));
+    }
     use vg360_engine::vg360_core::imageops::Rgb;
 
     const W: u32 = 320;

@@ -118,6 +118,33 @@ pub struct CalibrationSection {
     /// calibration accepted for moving the twin's zones into the GA frame
     #[serde(default = "twin_tol")]
     pub twin_tol_m: f64,
+    /// scheduled calibration runs every this many hours (needs `ga`); absent or 0: off
+    pub auto_every_h: Option<f64>,
+    /// no scheduled run in the first this many seconds after the server started
+    #[serde(default = "auto_quiet")]
+    pub auto_quiet_s: f64,
+}
+fn auto_quiet() -> f64 {
+    300.0
+}
+impl CalibrationSection {
+    fn check(&self) -> Result<(), String> {
+        if self.snapshots < 3 {
+            return Err("[calibration] snapshots: at least 3".into());
+        }
+        if !(self.snapshot_every_s.is_finite() && self.snapshot_every_s > 0.0) {
+            return Err("[calibration] snapshot_every_s must be more than 0".into());
+        }
+        if let Some(h) = self.auto_every_h {
+            if !h.is_finite() || (h != 0.0 && h < 0.01) {
+                return Err("[calibration] auto_every_h must be 0 (off) or at least 0.01".into());
+            }
+        }
+        if !(self.auto_quiet_s.is_finite() && self.auto_quiet_s >= 0.0) {
+            return Err("[calibration] auto_quiet_s must be 0 or more".into());
+        }
+        Ok(())
+    }
 }
 fn snapshots() -> usize {
     9
@@ -499,12 +526,7 @@ pub fn load(path: &Path) -> Result<(SiteCfg, Vec<Camera>, Vec<(String, CameraSit
         c.tamper_model = c.tamper_model.as_ref().map(|p| rel(p));
         c.ga = c.ga.as_ref().map(|p| rel(p));
         c.ga_mounts = c.ga_mounts.as_ref().map(|p| rel(p));
-        if c.snapshots < 3 {
-            return Err("[calibration] snapshots: at least 3".into());
-        }
-        if !(c.snapshot_every_s.is_finite() && c.snapshot_every_s > 0.0) {
-            return Err("[calibration] snapshot_every_s must be more than 0".into());
-        }
+        c.check()?;
     }
     if !(cfg.fps.is_finite() && cfg.fps > 0.0) {
         return Err("fps must be more than 0".into());
@@ -796,5 +818,54 @@ fn camera_loop(sources: &[Source], bell: &Arc<Bell>, period: Duration, app: &cra
                 };
             crate::lk(&app.status).insert(name, entry);
         }
+    }
+}
+
+/// Scheduled calibration runs (`[calibration] auto_every_h`, needs `ga`): a detached thread that lives as
+/// long as the process; every 30 s it starts a run when [`crate::calib::run_due`] says so. It never starts
+/// a run while one is active. Does nothing when the schedule is off.
+pub fn start_scheduler(app: &crate::AppRef) {
+    let Some(cal) = app.calib.as_ref() else { return };
+    if cal.runs.ga.is_none() || cal.runs.auto_h().is_none() {
+        return;
+    }
+    let Some(app) = app.me.upgrade() else { return };
+    let r = std::thread::Builder::new().name("vg360 calibration schedule".into()).spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(30));
+        let Some(cal) = app.calib.as_ref() else { return };
+        if cal.auto_due(crate::now()) {
+            // a panic must not end the schedule silently
+            match crate::catch_panic(|| crate::begin_run(&app, "scheduler", crate::calib::RunKind::Scheduled)) {
+                Ok(Ok(id)) => eprintln!("scheduled calibration run {id} started"),
+                Ok(Err(e)) => eprintln!("scheduled calibration run not started: {e}"),
+                Err(p) => eprintln!("scheduled calibration run panicked ({p}); the schedule continues"),
+            }
+        }
+    });
+    if let Err(e) = r {
+        eprintln!("calibration schedule thread: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn section(extra: &str) -> Result<(), String> {
+        let c: CalibrationSection = toml::from_str(&format!("dir = \"calib\"\n{extra}")).map_err(|e| e.to_string())?;
+        c.check()
+    }
+
+    #[test]
+    fn auto_schedule_config() {
+        let c: CalibrationSection = toml::from_str("dir = \"calib\"").unwrap();
+        assert!(c.auto_every_h.is_none() && c.auto_quiet_s == 300.0);
+        assert!(section("").is_ok());
+        assert!(section("auto_every_h = 0").is_ok());
+        assert!(section("auto_every_h = 24.0").is_ok());
+        assert!(section("auto_every_h = 0.001").is_err());
+        assert!(section("auto_every_h = -1.0").is_err());
+        assert!(section("auto_quiet_s = -1.0").is_err());
+        assert!(section("auto_quiet_s = 0.0").is_ok());
     }
 }
