@@ -819,7 +819,18 @@ fn calibration_worker(app: AppRef, frames: std::collections::BTreeMap<String, vg
             for l in lines {
                 eprintln!("calibration run: {l}");
             }
-            let who = calib::lk(&cal.run).as_ref().map(|r| r.started_by.clone()).unwrap_or_default();
+            let run = calib::lk(&cal.run).clone();
+            let who = run.as_ref().map(|r| r.started_by.clone()).unwrap_or_default();
+            if let Some(r) = &run {
+                app.evidence.camera_event(
+                    "site",
+                    "calibration-run-finished",
+                    json!({"id": r.id, "kind": r.kind, "manifest_sha256": r.manifest_sha256, "outcomes": r.outcomes}),
+                );
+                if let Some(by) = &r.promoted_by {
+                    app.evidence.camera_event("site", "calibration-run-promoted", json!({"id": r.id, "by": by}));
+                }
+            }
             for name in changed {
                 let state = cal.cams().get(name).map(|c| (c.id.clone(), c.p.clone()));
                 app.evidence.camera_event(
@@ -833,7 +844,16 @@ fn calibration_worker(app: AppRef, frames: std::collections::BTreeMap<String, vg
         }
         Err(e) => {
             eprintln!("calibration run failed: {e}");
-            app.evidence.camera_event("site", "calibration-run-failed", json!({"error": e}));
+            let run = calib::lk(&cal.run).clone();
+            let id = run.as_ref().map(|r| r.id.clone());
+            if let Some(r) = run.as_ref().filter(|r| r.manifest_sha256.is_some()) {
+                app.evidence.camera_event(
+                    "site",
+                    "calibration-run-finished",
+                    json!({"id": r.id, "kind": r.kind, "manifest_sha256": r.manifest_sha256, "outcomes": r.outcomes}),
+                );
+            }
+            app.evidence.camera_event("site", "calibration-run-failed", json!({"id": id, "error": e}));
         }
     }
     cal.finish_run(&r);
@@ -849,7 +869,7 @@ async fn calib_run(
         return err(StatusCode::NOT_FOUND, "no [calibration] on this site");
     };
     let r = match action.as_str() {
-        "start" => cal.start_run(&who.name).map(|v| {
+        "start" => cal.start_run(&who.name, calib::RunKind::Manual).map(|v| {
             app.evidence.camera_event("site", "calibration-run-started", v);
         }),
         "cancel" => {
