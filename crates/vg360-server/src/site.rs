@@ -289,10 +289,8 @@ pub struct SiteCfg {
 
 /// What the calibration capture sources (snapshot.rs) need to know about one camera.
 #[derive(Clone)]
-#[allow(dead_code)] // read by snapshot.rs, wired into calibration runs in the next change
 pub struct CamInfo {
     pub name: String,
-    pub url: String,
     pub user: Option<String>,
     pub password: Option<String>,
     /// ONVIF device service URL for snapshots
@@ -313,12 +311,10 @@ impl std::fmt::Debug for CamInfo {
     }
 }
 
-#[allow(dead_code)]
 impl CamInfo {
     pub fn new(camera: &Camera, onvif: Option<String>, capture: CaptureMode) -> CamInfo {
         CamInfo {
             name: camera.name.clone(),
-            url: camera.url.clone(),
             user: camera.user.clone(),
             password: camera.password.clone(),
             onvif,
@@ -346,10 +342,126 @@ fn onvif_device_url(c: &CameraCfg) -> Option<String> {
     })
 }
 
-#[allow(dead_code)]
 /// Capture info for every camera of a loaded site (`cams` as returned by [`load`]).
 pub fn cam_infos(cfg: &SiteCfg, cams: &[Camera]) -> Vec<CamInfo> {
     cfg.cameras.iter().zip(cams).map(|(c, cam)| CamInfo::new(cam, onvif_device_url(c), c.capture)).collect()
+}
+
+/// What a calibration run's capture thread needs at run time: every camera's capture info and `[decode]`.
+pub struct CaptureCtx {
+    pub cams: Vec<CamInfo>,
+    pub decode: DecodeSection,
+}
+
+/// Start the capture thread of the calibration run in progress (a run just started, or resumed after a
+/// restart): full-resolution stills from each linked camera that has not delivered yet, see snapshot.rs.
+/// One thread per run: a thread of an earlier (cancelled) run ends at its next check, and this one waits
+/// for it before it starts. The thread also ends the run's capture: it checks the per-camera deadlines
+/// once a second, so a run does not wait forever for cameras that never give a frame.
+pub fn start_capture(app: &crate::AppRef) {
+    let Some(plan) = app.calib.as_ref().and_then(|c| c.capture_plan()) else { return };
+    if app.capture_ctx.get().is_none() {
+        return;
+    }
+    let Some(app) = app.me.upgrade() else { return };
+    let epoch = plan.epoch;
+    if let Err(e) =
+        std::thread::Builder::new().name("vg360 calibration capture".into()).spawn(move || capture_thread(&app, epoch))
+    {
+        eprintln!("calibration capture thread: {e}");
+    }
+}
+
+fn capture_thread(app: &crate::AppRef, epoch: u64) {
+    let (Some(cal), Some(ctx)) = (app.calib.as_ref(), app.capture_ctx.get()) else { return };
+    let _only_one = crate::calib::lk(&cal.capture_thread);
+    let Some(plan) = cal.capture_plan().filter(|p| p.epoch == epoch) else { return };
+    let ga_sizes: BTreeMap<String, (u32, u32)> = match cal.load_ga() {
+        Ok(ga) => ga["camera_mounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                let (w, h) = (m["image_size"][0].as_u64()?, m["image_size"][1].as_u64()?);
+                Some((m["camera_id"].as_str()?.to_string(), (u32::try_from(w).ok()?, u32::try_from(h).ok()?)))
+            })
+            .collect(),
+        Err(e) => {
+            eprintln!("calibration capture: GA drawing: {e} (using the live frame size)");
+            BTreeMap::new()
+        }
+    };
+    // every camera at once: one after another, the last of many cameras would miss its deadline
+    // (snapshots × every + 60 s from the run's start)
+    std::thread::scope(|s| {
+        let (plan, ga_sizes) = (&plan, &ga_sizes);
+        for (name, id) in &plan.cameras {
+            s.spawn(move || capture_one(app, cal, ctx, epoch, plan, ga_sizes, name, id));
+        }
+    });
+    // the rest (live-stream cameras) is taken from the frames; this loop enforces the deadlines
+    while cal.capture_alive(epoch) {
+        if let Some(t) = cal.take_captured() {
+            crate::run_taken(app.clone(), t);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// One camera of a run's capture: its snapshots from `snapshot::grab`, or the live frames.
+#[allow(clippy::too_many_arguments)]
+fn capture_one(
+    app: &crate::AppRef,
+    cal: &crate::calib::Calibrations,
+    ctx: &CaptureCtx,
+    epoch: u64,
+    plan: &crate::calib::CapturePlan,
+    ga_sizes: &BTreeMap<String, (u32, u32)>,
+    name: &str,
+    id: &str,
+) {
+    {
+        if !cal.capture_alive(epoch) {
+            return;
+        }
+        let Some(info) = ctx.cams.iter().find(|c| c.name == name) else {
+            cal.note_source(epoch, name, "stream (no capture info for this camera)");
+            return;
+        };
+        let size = ga_sizes
+            .get(id)
+            .copied()
+            .or_else(|| {
+                let live = crate::rd(&app.live.cams).get(name).map(|c| (c.size.0 as u32, c.size.1 as u32));
+                live.filter(|s| s.0 > 0 && s.1 > 0)
+            })
+            .or(ctx.decode.width.zip(ctx.decode.height))
+            .unwrap_or((768, 448));
+        eprintln!("calibration capture {name}: {} snapshots at {}x{} ({:?})", plan.snapshots, size.0, size.1, info.capture);
+        let r =
+            crate::snapshot::grab(info, info.capture, &ctx.decode, size, plan.snapshots, Duration::from_secs_f64(plan.every_s));
+        if !cal.capture_alive(epoch) {
+            return; // cancelled (or a newer run): the frames belong to nobody
+        }
+        match r {
+            Ok(g) => {
+                let src = crate::snapshot::describe(&g);
+                match g.frames {
+                    Some(fr) => {
+                        let (w, h) = fr.first().map_or((0, 0), |f| (f.w as usize, f.h as usize));
+                        let frames: Vec<Vec<u8>> = fr.into_iter().map(|f| f.data).collect();
+                        if let Err(e) = cal.put_captured(epoch, name, (w, h), frames, &src) {
+                            cal.fail_camera(epoch, name, &format!("capture: {e}"));
+                        }
+                    }
+                    // the live stream's own frames, taken by the frame path
+                    None => cal.note_source(epoch, name, &src),
+                }
+            }
+            Err(e) => cal.fail_camera(epoch, name, &format!("capture: {e}")),
+        }
+    }
 }
 
 fn owner_only(path: &Path) -> Result<(), String> {

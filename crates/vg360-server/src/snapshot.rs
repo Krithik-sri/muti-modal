@@ -1,4 +1,3 @@
-#![allow(dead_code)] // wired into calibration runs in the next change
 #![cfg(feature = "cameras")]
 //! Full-resolution stills for calibration runs. The server's own decoded live frames are small (768x448);
 //! calibration wants the camera's native picture. Sources, best first:

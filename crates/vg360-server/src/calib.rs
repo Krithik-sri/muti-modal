@@ -36,8 +36,9 @@
 //! ```
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use vg360_calib::geom::{Cam, M3, V3};
 use vg360_calib::guard::{may_emit_zone_alert, CalState, Ev, Gray, Lifecycle, TamperModel, TamperMonitor};
@@ -104,6 +105,9 @@ pub struct Calibrations {
     /// the latest calibration run (shown on the Calibration page; kept in `dir/run.json`)
     pub run: Mutex<Option<Run>>,
     capture: Mutex<Option<Capture>>,
+    next_epoch: AtomicU64,
+    /// held by the one capture thread that is running (a thread of a cancelled run ends before the next starts)
+    pub capture_thread: Mutex<()>,
     /// the last Rig Twin ↔ calibration plan-frame check (shown on the Calibration page)
     pub twin_align: Mutex<Value>,
 }
@@ -189,6 +193,9 @@ pub struct Run {
     pub promoted_by: Option<String>,
     #[serde(default)]
     pub promoted_at: Option<String>,
+    /// cameras that failed in this run and kept their current calibration when it was promoted
+    #[serde(default)]
+    pub kept: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,6 +280,46 @@ struct Capture {
     frames: BTreeMap<String, Vec<Vec<u8>>>,
     size: BTreeMap<String, (usize, usize)>,
     next: BTreeMap<String, f64>,
+    /// identifies this capture: a capture thread of an earlier run (or a cancelled one) never writes into it
+    epoch: u64,
+    /// server time the capture started (the per-camera deadlines count from here)
+    started: f64,
+    /// cameras whose frames came from the active capture thread (the passive path ignores them)
+    active_done: BTreeSet<String>,
+    /// cameras that cannot deliver: name -> reason (excluded from the run)
+    failed: BTreeMap<String, String>,
+}
+
+impl Capture {
+    fn new(epoch: u64, started: f64) -> Capture {
+        Capture {
+            frames: BTreeMap::new(),
+            size: BTreeMap::new(),
+            next: BTreeMap::new(),
+            epoch,
+            started,
+            active_done: BTreeSet::new(),
+            failed: BTreeMap::new(),
+        }
+    }
+}
+
+/// What the capture thread of a run has to do: the cameras that have not delivered yet.
+#[derive(Clone, Debug)]
+pub struct CapturePlan {
+    pub epoch: u64,
+    pub snapshots: usize,
+    pub every_s: f64,
+    /// (site camera name, calibration id)
+    pub cameras: Vec<(String, String)>,
+}
+
+/// The end of a capture: every linked camera has delivered or failed.
+pub enum Taken {
+    /// frames by calibration id, for [`Calibrations::calibrate`]
+    Frames(BTreeMap<String, vg360_calib::calibrate::Frames>),
+    /// no camera delivered: the run is already finished as failed (message)
+    AllFailed(String),
 }
 
 /// Poison-tolerant lock: a panic elsewhere must not take every calibrated camera down with it.
@@ -589,6 +636,8 @@ impl Calibrations {
             uncalibrated: Mutex::new(uncalibrated),
             run: Mutex::new(None),
             capture: Mutex::new(None),
+            next_epoch: AtomicU64::new(1),
+            capture_thread: Mutex::new(()),
             twin_align: Mutex::new(Value::Null),
         };
         c.save();
@@ -1020,8 +1069,9 @@ impl Calibrations {
             manifest_sha256: None,
             promoted_by: None,
             promoted_at: None,
+            kept: vec![],
         };
-        *lk(&self.capture) = Some(Capture { frames: BTreeMap::new(), size: BTreeMap::new(), next: BTreeMap::new() });
+        *lk(&self.capture) = Some(Capture::new(self.next_epoch.fetch_add(1, Ordering::SeqCst), crate::now()));
         let _ = std::fs::remove_dir_all(self.pending_dir());
         self.save_run(&r);
         let v = serde_json::to_value(&r).unwrap_or_default();
@@ -1050,6 +1100,9 @@ impl Calibrations {
         }
         let mut g = lk(&self.capture);
         let Some(c) = g.as_mut() else { return };
+        if c.active_done.contains(name) || c.failed.contains_key(name) {
+            return; // the capture thread delivered (or gave up on) this camera
+        }
         let now = crate::now();
         if c.next.get(name).is_some_and(|&t| now < t) {
             return;
@@ -1084,27 +1137,190 @@ impl Calibrations {
         }
     }
 
-    /// When every linked camera has its snapshots: the frames by calibration id, and the run moves to
-    /// `calibrating` (the caller calibrates them off the frame loop).
-    pub fn take_captured(&self) -> Option<BTreeMap<String, vg360_calib::calibrate::Frames>> {
-        let mut g = lk(&self.capture);
+    /// Seconds a camera has to deliver all its snapshots, from the start of the run.
+    fn deadline_s(&self) -> f64 {
+        self.runs.snapshots as f64 * self.runs.snapshot_every_s + 60.0
+    }
+
+    /// The cameras the capture thread of the run in progress still has to serve (None: no run capturing).
+    pub fn capture_plan(&self) -> Option<CapturePlan> {
+        let g = lk(&self.capture);
         let c = g.as_ref()?;
-        if self.links.iter().any(|(n, _)| c.frames.get(n).map(|f| f.len()).unwrap_or(0) < self.runs.snapshots) {
-            return None;
+        let cameras = self
+            .links
+            .iter()
+            .filter(|(n, _)| {
+                c.frames.get(n).map_or(0, |f| f.len()) < self.runs.snapshots
+                    && !c.failed.contains_key(n)
+                    && !c.active_done.contains(n)
+            })
+            .cloned()
+            .collect();
+        Some(CapturePlan { epoch: c.epoch, snapshots: self.runs.snapshots, every_s: self.runs.snapshot_every_s, cameras })
+    }
+
+    /// Whether the capture `epoch` is still the one in progress (a cancel or a new run ends it).
+    pub fn capture_alive(&self, epoch: u64) -> bool {
+        lk(&self.capture).as_ref().is_some_and(|c| c.epoch == epoch)
+    }
+
+    /// The capture thread delivers a camera's snapshots (gray, `size` each): stored like passively captured
+    /// ones (also in `pending/<camera>/`), the camera is complete and `source` is recorded. Replaces any
+    /// frames the passive path took meanwhile. Refused when the capture `epoch` is over, the camera failed
+    /// already, or the frames are too few or do not fit `size`.
+    pub fn put_captured(
+        &self,
+        epoch: u64,
+        name: &str,
+        size: (usize, usize),
+        frames: Vec<Vec<u8>>,
+        source: &str,
+    ) -> Result<(), String> {
+        let mut g = lk(&self.capture);
+        let c = g.as_mut().filter(|c| c.epoch == epoch).ok_or("the capture is over")?;
+        if !self.links.iter().any(|(n, _)| n == name) || c.failed.contains_key(name) {
+            return Err(format!("{name}: not capturing"));
         }
-        let c = g.take()?;
+        if frames.len() < self.runs.snapshots || frames.iter().any(|f| f.len() != size.0 * size.1 || f.is_empty()) {
+            return Err(format!(
+                "{name}: {} frames of {}x{} given, {} needed",
+                frames.len(),
+                size.0,
+                size.1,
+                self.runs.snapshots
+            ));
+        }
+        let frames: Vec<Vec<u8>> = frames.into_iter().take(self.runs.snapshots).collect();
+        let d = self.pending_dir().join(name);
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::create_dir_all(&d);
+        for (i, f) in frames.iter().enumerate() {
+            if let Some(img) = image::GrayImage::from_raw(size.0 as u32, size.1 as u32, f.clone()) {
+                let _ = img.save(d.join(format!("frame_{i:02}.png")));
+            }
+        }
+        let n = frames.len();
+        c.frames.insert(name.to_string(), frames);
+        c.size.insert(name.to_string(), size);
+        c.active_done.insert(name.to_string());
         drop(g);
+        if let Some(r) = lk(&self.run).as_mut() {
+            r.captured.insert(name.to_string(), n);
+            r.sources.insert(name.to_string(), source.to_string());
+            self.save_run(r);
+        }
+        Ok(())
+    }
+
+    /// Record where a camera's snapshots come from (the passive stream path: "stream (notes)").
+    pub fn note_source(&self, epoch: u64, name: &str, source: &str) {
+        if !self.capture_alive(epoch) {
+            return;
+        }
+        if let Some(r) = lk(&self.run).as_mut() {
+            r.sources.insert(name.to_string(), source.to_string());
+            self.save_run(r);
+        }
+    }
+
+    /// A camera that cannot deliver: excluded from the run, outcome failed with `reason`.
+    pub fn fail_camera(&self, epoch: u64, name: &str, reason: &str) {
+        {
+            let mut g = lk(&self.capture);
+            let Some(c) = g.as_mut().filter(|c| c.epoch == epoch) else { return };
+            if c.failed.contains_key(name) || c.active_done.contains(name) {
+                return;
+            }
+            c.failed.insert(name.to_string(), reason.to_string());
+        }
+        self.record_failed(&[(name.to_string(), reason.to_string())]);
+    }
+
+    /// Failed captures into the run's outcomes (they survive into the final run.json).
+    fn record_failed(&self, items: &[(String, String)]) {
+        if items.is_empty() {
+            return;
+        }
+        if let Some(r) = lk(&self.run).as_mut() {
+            for (n, why) in items {
+                r.outcomes.insert(
+                    n.clone(),
+                    Outcome { result: OutcomeResult::Failed, reasons: vec![why.clone()], record_sha256: None },
+                );
+            }
+            self.save_run(r);
+        }
+    }
+
+    /// When every linked camera has delivered its snapshots or failed: the frames of those that delivered
+    /// by calibration id, and the run moves to `calibrating` (the caller calibrates them off the frame
+    /// loop). Cameras without their snapshots past the deadline (`snapshots × snapshot_every_s + 60 s`
+    /// from the start of the run) fail here, so a run never waits forever. If no camera delivered, the
+    /// run is finished as failed (outcomes recorded, `runs/<id>/run.json` written).
+    pub fn take_captured(&self) -> Option<Taken> {
+        self.take_captured_at(crate::now())
+    }
+
+    fn take_captured_at(&self, now: f64) -> Option<Taken> {
+        // (the run lock is never taken while the capture lock is held, as start_run takes them the other way)
+        let sources = lk(&self.run).as_ref().map(|r| r.sources.clone()).unwrap_or_default();
+        let deadline = self.deadline_s();
+        let (newly, taken) = {
+            let mut g = lk(&self.capture);
+            let c = g.as_mut()?;
+            let done = |c: &Capture, n: &String| c.frames.get(n).map_or(0, |f| f.len()) >= self.runs.snapshots;
+            let mut newly = vec![];
+            if now - c.started > deadline {
+                for (n, _) in &self.links {
+                    if !done(c, n) && !c.failed.contains_key(n) {
+                        let src = sources.get(n).cloned().unwrap_or_else(|| "stream".into());
+                        let why = format!("capture: no frames within {deadline:.0} s ({src})");
+                        c.failed.insert(n.clone(), why.clone());
+                        newly.push((n.clone(), why));
+                    }
+                }
+            }
+            let ready = self.links.iter().all(|(n, _)| done(c, n) || c.failed.contains_key(n));
+            (newly, if ready { g.take() } else { None })
+        };
+        self.record_failed(&newly);
+        let c = taken?;
         let mut out = BTreeMap::new();
+        let mut excluded = vec![];
         for (name, id) in &self.links {
-            let (w, h) = c.size[name];
-            out.insert(id.clone(), vg360_calib::calibrate::Frames { w, h, frames: c.frames[name].clone() });
+            match (c.frames.get(name), c.size.get(name)) {
+                (Some(f), Some(&(w, h))) if f.len() >= self.runs.snapshots && !c.failed.contains_key(name) => {
+                    out.insert(id.clone(), vg360_calib::calibrate::Frames { w, h, frames: f.clone() });
+                }
+                _ => excluded.push(name.clone()),
+            }
+        }
+        if out.is_empty() {
+            let why: Vec<String> = c.failed.iter().map(|(n, w)| format!("{n}: {w}")).collect();
+            let msg = format!("no camera delivered its snapshots ({})", why.join("; "));
+            self.fail_run(&msg);
+            return Some(Taken::AllFailed(msg));
         }
         if let Some(r) = lk(&self.run).as_mut() {
             r.phase = "calibrating".into();
             r.message = "calibrating: vanishing points, lens, AprilTag bundle adjustment, GA alignment, coverage".into();
+            if !excluded.is_empty() {
+                r.message += &format!(" (without {}: no snapshots)", excluded.join(", "));
+            }
             self.save_run(r);
         }
-        Some(out)
+        Some(Taken::Frames(out))
+    }
+
+    /// A run in which no camera delivered: staged in `runs/<id>/` (outcomes, manifest) and finished as failed.
+    fn fail_run(&self, msg: &str) {
+        let run = lk(&self.run).clone();
+        if let Some(mut run) = run.filter(|r| !r.id.is_empty()) {
+            let run_dir = self.runs_dir().join(&run.id);
+            self.seal_run(&mut run, &run_dir);
+            self.update_active(&run);
+        }
+        self.finish_run(&Err(msg.to_string()));
     }
 
     /// The GA drawing: a `vg360.ga-deck/v1` JSON (or, with the vectoriser, a raster sheet).
@@ -1183,10 +1399,13 @@ impl Calibrations {
             manifest_sha256: None,
             promoted_by: None,
             promoted_at: None,
+            kept: vec![],
         });
         if run.id.is_empty() {
             run.id = self.new_run_id();
         }
+        // cameras that failed to capture were recorded as failed already: those outcomes stay
+        let capture_failures = run.outcomes.clone();
         let run_dir = self.runs_dir().join(&run.id);
         let hist = run_dir.clone();
         for (id, fr) in &frames {
@@ -1223,6 +1442,7 @@ impl Calibrations {
                 Err(why)
             }
         };
+        run.outcomes.extend(capture_failures);
         self.seal_run(&mut run, &run_dir);
         self.update_active(&run);
         result?;
@@ -1357,6 +1577,19 @@ impl Calibrations {
         if !run_dir.join("twin_cameras.json").is_file() {
             return Err(format!("run {id} produced no twin_cameras.json"));
         }
+        // a camera that failed in this run keeps its current calibration (record, overlay, reference)
+        let current = read_twin(&self.dir).ok();
+        let kept: Vec<(String, String)> = self
+            .links
+            .iter()
+            .filter(|(n, id)| {
+                run.outcomes.get(n).is_some_and(|o| o.result == OutcomeResult::Failed)
+                    && current.as_ref().is_some_and(|v| !v["cameras"][id].is_null())
+            })
+            .cloned()
+            .collect();
+        let keeps =
+            |name: &str| kept.iter().any(|(_, id)| name == format!("overlay_{id}.png") || name == format!("reference_{id}.png"));
         let mut hist = self.dir.join("history").join(now_iso().replace(':', "-"));
         let base = hist.clone();
         let mut n = 2;
@@ -1368,15 +1601,37 @@ impl Calibrations {
         for f in std::fs::read_dir(&self.dir).map_err(|e| e.to_string())?.flatten() {
             let (p, name) = (f.path(), f.file_name().to_string_lossy().to_string());
             if p.is_file() && is_result_file(&name) {
-                let _ = std::fs::rename(&p, hist.join(&name));
+                if keeps(&name) {
+                    let _ = std::fs::copy(&p, hist.join(&name));
+                } else {
+                    let _ = std::fs::rename(&p, hist.join(&name));
+                }
             }
         }
         for f in std::fs::read_dir(&run_dir).map_err(|e| e.to_string())?.flatten() {
             let (p, name) = (f.path(), f.file_name().to_string_lossy().to_string());
-            if p.is_file() && is_result_file(&name) {
+            if !p.is_file() || !is_result_file(&name) || keeps(&name) {
+                continue;
+            }
+            if name == "twin_cameras.json" && !kept.is_empty() {
+                let mut v = read_twin(&run_dir)?;
+                if !v["cameras"].is_object() {
+                    v["cameras"] = json!({});
+                }
+                for (_, id) in &kept {
+                    v["cameras"][id] = current.as_ref().map(|c| c["cameras"][id].clone()).unwrap_or(Value::Null);
+                }
+                std::fs::write(self.dir.join(&name), serde_json::to_string_pretty(&v).unwrap_or_default())
+                    .map_err(|e| format!("{name}: {e}"))?;
+            } else {
                 std::fs::copy(&p, self.dir.join(&name)).map_err(|e| format!("{name}: {e}"))?;
             }
         }
+        let kept_names: Vec<String> = kept.iter().map(|(n, _)| n.clone()).collect();
+        if !kept_names.is_empty() {
+            eprintln!("calibration run {id}: kept the current calibration of {} (failed in this run)", kept_names.join(", "));
+        }
+        run.kept = kept_names;
         let changed = self.adopt(who)?;
         let not_ok: Vec<String> = run
             .outcomes
@@ -1606,7 +1861,9 @@ impl Calibrations {
                 self.runs.snapshots,
                 self.runs.snapshot_every_s
             );
-            *lk(&self.capture) = Some(Capture { frames, size, next: BTreeMap::new() });
+            let mut cap = Capture::new(self.next_epoch.fetch_add(1, Ordering::SeqCst), crate::now());
+            (cap.frames, cap.size) = (frames, size);
+            *lk(&self.capture) = Some(cap);
             self.save_run(&r);
         } else if r.phase == "capturing" || r.phase == "calibrating" {
             r.phase = "failed".into();
@@ -1784,7 +2041,7 @@ mod tests {
         for _ in 0..3 {
             c.capture_frame("S1", &rgb(&scene(0)));
         }
-        let frames = c.take_captured().expect("3 snapshots");
+        let Some(Taken::Frames(frames)) = c.take_captured() else { panic!("3 snapshots") };
         assert_eq!(frames["CAM-01"].frames.len(), 3);
         write_twin(&dir, record("CAM-01", 0.0, "PROPOSED"), None);
         scene(0).save(dir.join("reference_CAM-01.png")).unwrap();
@@ -1818,6 +2075,125 @@ mod tests {
         assert!(Calibrations::load(&dir, None, &links(), &state, 1.0, 0.1, RunSettings::default()).is_err());
     }
 
+    /// Two linked cameras (S1 -> CAM-01, S2 -> CAM-02), in-app runs of 3 snapshots, a run started.
+    fn two_cameras(tag: &str) -> (Calibrations, u64, f64) {
+        let root = std::env::temp_dir().join(format!("vg360-calib-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dir, state) = (root.join("calib"), root.join("state"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runs = RunSettings { ga: Some(root.join("ga.json")), snapshots: 3, snapshot_every_s: 0.0, ..Default::default() };
+        let links = vec![("S1".to_string(), "CAM-01".to_string()), ("S2".to_string(), "CAM-02".to_string())];
+        let c = Calibrations::load(&dir, None, &links, &state, 1.0, 0.1, runs).unwrap();
+        c.start_run("omar", RunKind::Manual).unwrap();
+        let plan = c.capture_plan().unwrap();
+        assert_eq!(plan.cameras.len(), 2);
+        let started = lk(&c.capture).as_ref().unwrap().started;
+        (c, plan.epoch, started)
+    }
+
+    fn gray_frames(shift: i64) -> Vec<Vec<u8>> {
+        (0..3).map(|_| scene(shift).into_raw()).collect()
+    }
+
+    #[test]
+    fn an_active_camera_and_a_passive_one_complete_a_capture() {
+        let (c, epoch, started) = two_cameras("active-passive");
+        c.put_captured(epoch, "S1", (W as usize, H as usize), gray_frames(0), "onvif 320×180").unwrap();
+        c.note_source(epoch, "S2", "stream (rtsp: no stream)");
+        assert!(c.take_captured_at(started + 1.0).is_none(), "S2 has no frames yet");
+        assert_eq!(c.capture_plan().unwrap().cameras, vec![("S2".to_string(), "CAM-02".to_string())]);
+        for _ in 0..3 {
+            c.capture_frame("S2", &rgb(&scene(1)));
+        }
+        let Some(Taken::Frames(f)) = c.take_captured_at(started + 2.0) else { panic!("both cameras are complete") };
+        assert_eq!((f["CAM-01"].frames.len(), f["CAM-02"].frames.len()), (3, 3));
+        assert_eq!((f["CAM-01"].w, f["CAM-01"].h), (W as usize, H as usize));
+        let r = lk(&c.run).clone().unwrap();
+        assert_eq!(r.phase, "calibrating");
+        assert_eq!(r.sources["S1"], "onvif 320×180");
+        assert_eq!(r.sources["S2"], "stream (rtsp: no stream)");
+        assert_eq!((r.captured["S1"], r.captured["S2"]), (3, 3));
+        assert!(c.pending_dir().join("S1/frame_02.png").is_file());
+        assert!(!c.capture_alive(epoch), "the capture ended");
+    }
+
+    #[test]
+    fn a_camera_without_frames_past_its_deadline_is_failed_and_the_run_goes_on() {
+        let (c, epoch, started) = two_cameras("deadline");
+        c.put_captured(epoch, "S1", (W as usize, H as usize), gray_frames(0), "rtsp 320×180").unwrap();
+        c.note_source(epoch, "S2", "stream (onvif: not configured)");
+        // 3 snapshots x 0 s + 60 s
+        assert!(c.take_captured_at(started + 59.0).is_none());
+        assert!(lk(&c.run).as_ref().unwrap().outcomes.is_empty());
+        let Some(Taken::Frames(f)) = c.take_captured_at(started + 61.0) else { panic!("S1 is complete, S2 failed") };
+        assert_eq!(f.keys().collect::<Vec<_>>(), vec!["CAM-01"]);
+        let o = lk(&c.run).as_ref().unwrap().outcomes.clone();
+        assert_eq!(o["S2"].result, OutcomeResult::Failed);
+        assert!(o["S2"].reasons[0].starts_with("capture: no frames within 60 s") && o["S2"].reasons[0].contains("stream (onvif"));
+        assert!(!o.contains_key("S1"));
+    }
+
+    #[test]
+    fn a_failed_capture_outcome_survives_into_the_run() {
+        let (c, epoch, started) = two_cameras("explicit-fail");
+        c.fail_camera(epoch, "S2", "capture: onvif: http: connection refused");
+        c.put_captured(epoch, "S1", (W as usize, H as usize), gray_frames(0), "onvif 320×180").unwrap();
+        assert!(
+            matches!(c.take_captured_at(started + 1.0), Some(Taken::Frames(_))),
+            "all cameras complete or failed: no waiting"
+        );
+        let o = lk(&c.run).as_ref().unwrap().outcomes.clone();
+        assert_eq!(o["S2"].reasons, vec!["capture: onvif: http: connection refused".to_string()]);
+    }
+
+    #[test]
+    fn all_cameras_failing_fails_the_run_without_calibrating() {
+        let (c, epoch, started) = two_cameras("all-fail");
+        c.fail_camera(epoch, "S1", "capture: rtsp: no frame within 15 s");
+        assert!(c.take_captured_at(started + 1.0).is_none(), "S2 is still capturing");
+        let Some(Taken::AllFailed(m)) = c.take_captured_at(started + 61.0) else { panic!("S2 timed out: all failed") };
+        assert!(m.contains("S1") && m.contains("S2"), "{m}");
+        let r = lk(&c.run).clone().unwrap();
+        assert_eq!(r.phase, "failed", "{}", r.message);
+        assert!(r.outcomes.values().all(|o| o.result == OutcomeResult::Failed) && r.outcomes.len() == 2);
+        assert!(r.manifest_sha256.is_some() && r.finished_at.is_some());
+        let saved: Run =
+            serde_json::from_str(&std::fs::read_to_string(c.runs_dir().join(&r.id).join("run.json")).unwrap()).unwrap();
+        assert_eq!((saved.phase.as_str(), saved.outcomes.len()), ("failed", 2));
+        assert!(c.capture_plan().is_none() && !c.pending_dir().exists());
+        // and a new run can start
+        assert!(c.start_run("omar", RunKind::Manual).is_ok());
+    }
+
+    #[test]
+    fn the_passive_path_ignores_a_camera_the_active_path_completed() {
+        let (c, epoch, started) = two_cameras("ignore-passive");
+        let size = (W as usize, H as usize);
+        c.put_captured(epoch, "S1", size, gray_frames(0), "onvif 320×180").unwrap();
+        let before = lk(&c.capture).as_ref().unwrap().frames["S1"].clone();
+        for _ in 0..5 {
+            c.capture_frame("S1", &rgb(&scene(40)));
+        }
+        {
+            let g = lk(&c.capture);
+            assert_eq!(g.as_ref().unwrap().frames["S1"], before);
+            assert_eq!(g.as_ref().unwrap().frames["S1"].len(), 3);
+        }
+        // too few frames, a stale epoch and a failed camera are refused
+        assert!(c.put_captured(epoch, "S2", size, vec![scene(0).into_raw()], "x").is_err());
+        assert!(c.put_captured(epoch + 1, "S2", size, gray_frames(0), "x").is_err());
+        c.fail_camera(epoch, "S2", "capture: x");
+        assert!(c.put_captured(epoch, "S2", size, gray_frames(0), "x").is_err());
+        // a cancel ends the capture for the thread, and a new run has its own epoch
+        c.cancel_run();
+        assert!(!c.capture_alive(epoch));
+        assert!(c.put_captured(epoch, "S2", size, gray_frames(0), "x").is_err());
+        c.start_run("omar", RunKind::Manual).unwrap();
+        let p = c.capture_plan().unwrap();
+        assert!(p.epoch != epoch && p.cameras.len() == 2 && !c.capture_alive(epoch));
+        let _ = started;
+    }
+
     /// A finished (staged) run in `dir/runs/<id>/`, as `calibrate` leaves it, without running the calibration.
     fn stage_run(c: &Calibrations, id: &str, kind: RunKind, started_at: &str, rec: Value) -> Run {
         let run_dir = c.runs_dir().join(id);
@@ -1840,9 +2216,91 @@ mod tests {
             manifest_sha256: None,
             promoted_by: None,
             promoted_at: None,
+            kept: vec![],
         };
         c.seal_run(&mut run, &run_dir);
         run
+    }
+
+    /// `dir` with the given cameras' records (CAM-01 -> S1, CAM-02 -> S2) and a staged run that has only
+    /// CAM-02 (ok) and S1 as `failed`.
+    fn kept_setup(tag: &str, current: &[&str]) -> Calibrations {
+        let root = std::env::temp_dir().join(format!("vg360-calib-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dir, state) = (root.join("calib"), root.join("state"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cams: serde_json::Map<String, Value> =
+            current.iter().map(|id| (id.to_string(), record(id, 0.0, "PROPOSED"))).collect();
+        let v = json!({"schema": "vg360.twin-cameras/v1", "site": {"site": "test"}, "cameras": cams, "report": null});
+        std::fs::write(dir.join("twin_cameras.json"), v.to_string()).unwrap();
+        for id in current {
+            scene(0).save(dir.join(format!("reference_{id}.png"))).unwrap();
+            scene(0).save(dir.join(format!("overlay_{id}.png"))).unwrap();
+        }
+        let links = vec![("S1".to_string(), "CAM-01".to_string()), ("S2".to_string(), "CAM-02".to_string())];
+        let runs = RunSettings { ga: Some(root.join("ga.json")), snapshots: 3, snapshot_every_s: 1.0, ..Default::default() };
+        let c = Calibrations::load(&dir, None, &links, &state, 1.0, 0.1, runs).unwrap();
+        let run_dir = c.runs_dir().join("20261210T010203Z");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let v = json!({"schema": "vg360.twin-cameras/v1", "site": {"site": "run"}, "cameras": {"CAM-02": record("CAM-02", 3.0, "PROPOSED")}, "report": null});
+        std::fs::write(run_dir.join("twin_cameras.json"), v.to_string()).unwrap();
+        scene(2).save(run_dir.join("reference_CAM-02.png")).unwrap();
+        scene(2).save(run_dir.join("overlay_CAM-02.png")).unwrap();
+        let mut run = Run {
+            started_by: "pat".into(),
+            started_at: now_iso(),
+            phase: "done".into(),
+            captured: BTreeMap::new(),
+            message: String::new(),
+            finished_at: None,
+            id: "20261210T010203Z".into(),
+            kind: RunKind::Scheduled,
+            sources: BTreeMap::new(),
+            outcomes: c.outcomes_from(&run_dir),
+            manifest_sha256: None,
+            promoted_by: None,
+            promoted_at: None,
+            kept: vec![],
+        };
+        run.outcomes.insert(
+            "S1".into(),
+            Outcome { result: OutcomeResult::Failed, reasons: vec!["capture: no frames".into()], record_sha256: None },
+        );
+        c.seal_run(&mut run, &run_dir);
+        c
+    }
+
+    #[test]
+    fn a_camera_that_failed_in_a_run_keeps_its_calibration_on_promote() {
+        let c = kept_setup("kept", &["CAM-01", "CAM-02"]);
+        for n in ["S1", "S2"] {
+            c.propose(n, "alice").unwrap();
+            c.confirm(n, "bob").unwrap();
+        }
+        let sha = c.cams()["S1"].p.record_sha256.clone();
+        let ref_sha = file_sha(&c.dir.join("reference_CAM-01.png"));
+        let before = c.zone_ok("S1");
+        assert!(before.as_ref().unwrap().0);
+        assert_eq!(c.promote("20261210T010203Z", "pat").unwrap(), vec!["S2".to_string()]);
+        assert_eq!(c.cams()["S1"].p.record_sha256, sha);
+        assert_eq!(c.cams()["S1"].p.confirmed_by.as_deref(), Some("bob"));
+        assert_eq!(c.zone_ok("S1"), before);
+        assert_eq!(file_sha(&c.dir.join("reference_CAM-01.png")), ref_sha);
+        assert!(c.dir.join("overlay_CAM-01.png").is_file());
+        assert_eq!(c.cams()["S2"].p.proposed_by.as_deref(), Some("pat"));
+        assert!(c.cams()["S2"].p.confirmed_by.is_none());
+        assert_eq!(c.cams()["S2"].cam.c[0], 3.0);
+        let (r, _) = c.run("20261210T010203Z").unwrap();
+        assert_eq!(r.kept, vec!["S1".to_string()]);
+    }
+
+    #[test]
+    fn a_failed_camera_without_a_previous_record_stays_absent() {
+        let c = kept_setup("kept-none", &["CAM-02"]);
+        assert_eq!(c.promote("20261210T010203Z", "pat").unwrap(), vec!["S2".to_string()]);
+        assert!(!c.cams().contains_key("S1") && c.cams().contains_key("S2"));
+        assert!(c.uncalibrated.lock().unwrap().contains_key("S1"));
+        assert!(c.run("20261210T010203Z").unwrap().0.kept.is_empty());
     }
 
     fn dir_hashes(dir: &Path) -> BTreeMap<String, String> {

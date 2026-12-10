@@ -96,6 +96,10 @@ pub(crate) struct App {
     pub me: std::sync::Weak<App>,
     /// each camera's calibration-health verdict (see `update_health`)
     pub health: Mutex<BTreeMap<String, health::Status>>,
+    /// each site camera's capture info and `[decode]`, for the active capture of calibration runs
+    /// (set at start-up in site run mode, never in the others)
+    #[cfg(feature = "cameras")]
+    pub capture_ctx: std::sync::OnceLock<site::CaptureCtx>,
 }
 
 impl App {
@@ -142,6 +146,8 @@ impl App {
             security,
             calib,
             health: Mutex::new(BTreeMap::new()),
+            #[cfg(feature = "cameras")]
+            capture_ctx: std::sync::OnceLock::new(),
         })
     }
 }
@@ -432,9 +438,9 @@ pub(crate) fn process(app: &App, rgb: &Rgb, camera: &str, t: f64, source: FrameS
         }
         // Calibrate now: snapshots from the cameras' own streams; calibrated off the frame loop
         cal.capture_frame(camera, rgb);
-        if let Some(frames) = cal.take_captured() {
+        if let Some(taken) = cal.take_captured() {
             if let Some(me) = app.me.upgrade() {
-                std::thread::spawn(move || calibration_worker(me, frames));
+                std::thread::spawn(move || run_taken(me, taken));
             }
         }
     }
@@ -809,6 +815,22 @@ pub(crate) fn calibration_to_engine(app: &App, cam: &str, reset: bool, why: &str
     }
 }
 
+/// The end of a run's capture: calibrate the snapshots, or record that no camera delivered any.
+pub(crate) fn run_taken(app: AppRef, taken: calib::Taken) {
+    match taken {
+        calib::Taken::Frames(frames) => calibration_worker(app, frames),
+        calib::Taken::AllFailed(e) => {
+            eprintln!("calibration run failed: {e}");
+            let run = app.calib.as_ref().and_then(|c| calib::lk(&c.run).clone());
+            app.evidence.camera_event(
+                "site",
+                "calibration-run-failed",
+                json!({"id": run.as_ref().map(|r| &r.id), "error": e, "outcomes": run.as_ref().map(|r| &r.outcomes)}),
+            );
+        }
+    }
+}
+
 /// A calibration run's snapshots, calibrated in the background: the changed cameras (proposed by the
 /// engineer who started the run) get their new model in the engine and a fresh guard reference.
 fn calibration_worker(app: AppRef, frames: std::collections::BTreeMap<String, vg360_calib::calibrate::Frames>) {
@@ -828,7 +850,7 @@ fn calibration_worker(app: AppRef, frames: std::collections::BTreeMap<String, vg
                     json!({"id": r.id, "kind": r.kind, "manifest_sha256": r.manifest_sha256, "outcomes": r.outcomes}),
                 );
                 if let Some(by) = &r.promoted_by {
-                    app.evidence.camera_event("site", "calibration-run-promoted", json!({"id": r.id, "by": by}));
+                    app.evidence.camera_event("site", "calibration-run-promoted", json!({"id": r.id, "by": by, "kept": r.kept}));
                 }
             }
             for name in changed {
@@ -871,6 +893,9 @@ async fn calib_run(
     let r = match action.as_str() {
         "start" => cal.start_run(&who.name, calib::RunKind::Manual).map(|v| {
             app.evidence.camera_event("site", "calibration-run-started", v);
+            // full-resolution stills from the cameras, on their own thread (site run mode only)
+            #[cfg(feature = "cameras")]
+            site::start_capture(&app);
         }),
         "cancel" => {
             cal.cancel_run();
@@ -1205,7 +1230,9 @@ fn main() {
                     }
                     None => None,
                 };
+                let capture_ctx = site::CaptureCtx { cams: site::cam_infos(&cfg, &cams), decode: cfg.decode.clone() };
                 let app = App::new(e, ev, info, g, sec, calib);
+                let _ = app.capture_ctx.set(capture_ctx);
                 // the twin applied in the console last time, else the one named in site.toml
                 let saved = state.join("twin.json");
                 let twin_file = if saved.exists() { Some(saved) } else { cfg.twin.clone() };
@@ -1217,6 +1244,8 @@ fn main() {
                     eprintln!("Rig Twin {}: {r}", p.display());
                 }
                 let _cams = site::run(&cfg, cams, app.clone())?;
+                // a run that was capturing when the server stopped carries on with the cameras that lack snapshots
+                site::start_capture(&app);
                 access::serve(router(app), &cfg.http.addr, tls)
             }
             Some("user") => user_cmd(&args),
