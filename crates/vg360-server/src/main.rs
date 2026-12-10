@@ -37,6 +37,7 @@ mod health;
 mod live;
 #[cfg(feature = "cameras")]
 mod site;
+mod snapshot;
 mod tune;
 mod twin;
 

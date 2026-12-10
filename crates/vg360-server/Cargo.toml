@@ -39,3 +39,7 @@ sha2 = "0.10"
 axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+# calibration capture sources (snapshot.rs): ONVIF snapshots over http(s) (read-only calls)
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+sha1 = "0.11"
+md-5 = "0.10"

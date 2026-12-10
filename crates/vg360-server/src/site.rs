@@ -206,12 +206,34 @@ pub struct EvidenceSection {
     pub spool: Option<PathBuf>,
 }
 
+/// Where calibration runs take their full-resolution stills from (see snapshot.rs).
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureMode {
+    /// ONVIF snapshot if the camera has a device service, else a full-size RTSP grab, else the live stream
+    #[default]
+    Auto,
+    /// ONVIF snapshots only
+    Onvif,
+    /// a separate full-size RTSP stream only
+    Rtsp,
+    /// the server's own decoded live frames (upscaled)
+    Stream,
+}
+
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct CameraCfg {
     pub name: String,
     pub url: Option<String>,
     pub onvif: Option<String>,
+    /// calibration stills: auto (default), onvif, rtsp or stream
+    #[serde(default)]
+    pub capture: CaptureMode,
+    /// the camera's ONVIF device service URL for snapshots, e.g. `http://10.0.0.21:2020/onvif/device_service`
+    /// (http or https, no credentials in it). Defaults to the `onvif` device when that is set; use this with a
+    /// `url` camera. (Not named `onvif`: that key already means "find the stream through ONVIF".)
+    pub onvif_snapshot: Option<String>,
     /// ONVIF: which stream (default "colour": the pipeline's PPE and fire/smoke classifiers need colour)
     pub stream: Option<String>,
     pub user: Option<String>,
@@ -263,6 +285,71 @@ pub struct SiteCfg {
     pub calibration: Option<CalibrationSection>,
     #[serde(default, rename = "camera")]
     pub cameras: Vec<CameraCfg>,
+}
+
+/// What the calibration capture sources (snapshot.rs) need to know about one camera.
+#[derive(Clone)]
+#[allow(dead_code)] // read by snapshot.rs, wired into calibration runs in the next change
+pub struct CamInfo {
+    pub name: String,
+    pub url: String,
+    pub user: Option<String>,
+    pub password: Option<String>,
+    /// ONVIF device service URL for snapshots
+    pub onvif: Option<String>,
+    pub capture: CaptureMode,
+    /// the camera as the live reader opens it (a full-size RTSP grab opens its own copy)
+    pub camera: Camera,
+}
+
+impl std::fmt::Debug for CamInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CamInfo")
+            .field("name", &self.name)
+            .field("onvif", &self.onvif)
+            .field("capture", &self.capture)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+#[allow(dead_code)]
+impl CamInfo {
+    pub fn new(camera: &Camera, onvif: Option<String>, capture: CaptureMode) -> CamInfo {
+        CamInfo {
+            name: camera.name.clone(),
+            url: camera.url.clone(),
+            user: camera.user.clone(),
+            password: camera.password.clone(),
+            onvif,
+            capture,
+            camera: camera.clone(),
+        }
+    }
+}
+
+/// An http(s) URL's authority holds `user@`: credentials do not belong in URLs.
+fn url_has_credentials(url: &str) -> bool {
+    url.split_once("://").map(|x| x.1).is_some_and(|r| r.split('/').next().unwrap_or("").contains('@'))
+}
+
+/// The ONVIF device service URL of a camera: `onvif_snapshot`, else the `onvif` device (a host or a URL).
+fn onvif_device_url(c: &CameraCfg) -> Option<String> {
+    if let Some(u) = &c.onvif_snapshot {
+        return Some(u.clone());
+    }
+    let d = c.onvif.as_ref()?;
+    Some(if d.starts_with("http://") || d.starts_with("https://") {
+        d.clone()
+    } else {
+        format!("http://{}/onvif/device_service", d.trim_end_matches('/'))
+    })
+}
+
+#[allow(dead_code)]
+/// Capture info for every camera of a loaded site (`cams` as returned by [`load`]).
+pub fn cam_infos(cfg: &SiteCfg, cams: &[Camera]) -> Vec<CamInfo> {
+    cfg.cameras.iter().zip(cams).map(|(c, cam)| CamInfo::new(cam, onvif_device_url(c), c.capture)).collect()
 }
 
 fn owner_only(path: &Path) -> Result<(), String> {
@@ -337,8 +424,19 @@ pub fn load(path: &Path) -> Result<(SiteCfg, Vec<Camera>, Vec<(String, CameraSit
             }
             _ => return Err(err("give one of `url` and `onvif`")),
         };
-        if url.split_once("://").map(|x| x.1).is_some_and(|r| r.split('/').next().unwrap_or("").contains('@')) {
+        if url_has_credentials(&url) {
             return Err(err("put the user and password in `user` and `password_file`, not in the URL"));
+        }
+        if let Some(u) = &c.onvif_snapshot {
+            if !(u.starts_with("http://") || u.starts_with("https://")) {
+                return Err(err("`onvif_snapshot` must be an http:// or https:// device service URL"));
+            }
+            if url_has_credentials(u) {
+                return Err(err("put the user and password in `user` and `password_file`, not in `onvif_snapshot`"));
+            }
+        }
+        if c.capture == CaptureMode::Onvif && onvif_device_url(c).is_none() {
+            return Err(err("capture = \"onvif\" needs `onvif_snapshot` (or an `onvif` device)"));
         }
         if [c.password.is_some(), c.password_file.is_some(), c.password_env.is_some()].iter().filter(|&&s| s).count() > 1 {
             return Err(err("give one of password, password_file, password_env"));
