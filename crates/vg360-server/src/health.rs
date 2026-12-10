@@ -45,6 +45,9 @@ pub enum Reason {
     NotConfirmed,
     NotWatched,
     Degraded,
+    TooFewTags,
+    GateFailed,
+    CaptureFailed,
 }
 
 impl Reason {
@@ -58,6 +61,9 @@ impl Reason {
             Reason::NotConfirmed => "NOT_CONFIRMED",
             Reason::NotWatched => "NOT_WATCHED",
             Reason::Degraded => "DEGRADED",
+            Reason::TooFewTags => "TOO_FEW_TAGS",
+            Reason::GateFailed => "GATE_FAILED",
+            Reason::CaptureFailed => "CAPTURE_FAILED",
         }
     }
 }
@@ -97,12 +103,49 @@ pub struct CalView {
     pub alarm_class: Option<String>,
 }
 
+/// Why a calibration run failed for a camera.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunFailKind {
+    /// the snapshots could not be taken
+    Capture,
+    /// too few / unlinked / poorly reprojected AprilTags
+    Tags,
+    /// another quality-gate failure (checkpoints, missing output)
+    Gate,
+}
+
+/// Classify a failed or needs-review run outcome by its reasons (the strings of vg360-calib's tag
+/// linking and `tag_quality_gate`, and the server's `capture: ...` failures).
+pub fn classify(_result_failed: bool, reasons: &[String]) -> RunFailKind {
+    if reasons.iter().any(|r| r.starts_with("capture:")) {
+        return RunFailKind::Capture;
+    }
+    // "checkpoint tag N ..." is a gate check on a held-out tag, not a shortage of tags
+    let tags = |r: &String| r.contains("tag") && !r.starts_with("checkpoint tag");
+    if reasons.iter().any(tags) {
+        RunFailKind::Tags
+    } else {
+        RunFailKind::Gate
+    }
+}
+
+/// The calibration runs as they matter to one camera.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunView {
+    /// a run is capturing / calibrating: e.g. "capturing 3/9" or "calibrating"
+    pub active: Option<String>,
+    /// the newest finished run failed or needs review for this camera, and no later ok run or
+    /// engineer confirmation has cleared it: (kind, run id, reasons)
+    pub last_failed: Option<(RunFailKind, String, Vec<String>)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Inputs {
     pub stream_error: Option<String>,
     pub has_frame: bool,
     pub guard: Option<GuardView>,
     pub cal: Option<CalView>,
+    pub run: Option<RunView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -195,6 +238,33 @@ pub fn derive(i: &Inputs) -> Status {
             "check the view (blur or occlusion), then re-propose and confirm",
         );
     }
+    if let Some((kind, id, reasons)) = i.run.as_ref().and_then(|r| r.last_failed.as_ref()) {
+        let mut why = reasons.join("; ");
+        if why.chars().count() > 300 {
+            why = why.chars().take(300).collect::<String>() + "...";
+        }
+        let detail = format!("calibration run {id}: {why}");
+        return match kind {
+            RunFailKind::Capture => assist(
+                Reason::CaptureFailed,
+                &detail,
+                "check the camera is reachable at full resolution (RTSP/ONVIF), then run Calibrate now",
+            ),
+            RunFailKind::Tags => assist(
+                Reason::TooFewTags,
+                &detail,
+                "make sure the permanent tags are visible, clean and lit, then run Calibrate now",
+            ),
+            RunFailKind::Gate => assist(
+                Reason::GateFailed,
+                &detail,
+                "check the calibration report (quality gate), fix the cause, then run Calibrate now",
+            ),
+        };
+    }
+    if let Some(a) = i.run.as_ref().and_then(|r| r.active.as_deref()) {
+        return correcting(&format!("calibration run: {a}"));
+    }
     if !i.has_frame {
         return correcting("starting: waiting for the first frame");
     }
@@ -236,7 +306,7 @@ mod tests {
         }
     }
     fn base() -> Inputs {
-        Inputs { stream_error: None, has_frame: true, guard: Some(gv("Ok", "Aligned")), cal: Some(cv()) }
+        Inputs { stream_error: None, has_frame: true, guard: Some(gv("Ok", "Aligned")), cal: Some(cv()), run: None }
     }
     fn check(name: &str, i: Inputs, h: Health, r: Option<Reason>) {
         let s = derive(&i);
@@ -349,6 +419,75 @@ mod tests {
         let mut i = base();
         i.guard = Some(gv("Ok", "Paused"));
         check("paused is never ok", i, Health::AutoCorrecting, None);
+    }
+
+    fn failed(kind: RunFailKind) -> Option<RunView> {
+        Some(RunView { active: None, last_failed: Some((kind, "20260101T000000Z".into(), vec!["why".into()])) })
+    }
+
+    #[test]
+    fn run_rules() {
+        let na = Health::NeedsAssistance;
+        for (k, r, step) in [
+            (RunFailKind::Capture, Reason::CaptureFailed, "full resolution"),
+            (RunFailKind::Tags, Reason::TooFewTags, "permanent tags"),
+            (RunFailKind::Gate, Reason::GateFailed, "quality gate"),
+        ] {
+            let mut i = base();
+            i.run = failed(k);
+            let s = derive(&i);
+            assert!(s.detail.starts_with("calibration run 20260101T000000Z: why") && s.next_step.contains(step), "{s:?}");
+            check("failed run", i, na, Some(r));
+        }
+        let (a, b, c) = (Reason::CaptureFailed.label(), Reason::TooFewTags.label(), Reason::GateFailed.label());
+        assert_eq!((a, b, c), ("CAPTURE_FAILED", "TOO_FEW_TAGS", "GATE_FAILED"));
+        // stream down beats a failed run; not confirmed beats it; it beats a compensated guard
+        let mut i = base();
+        (i.stream_error, i.run) = (Some("down".into()), failed(RunFailKind::Tags));
+        check("stream beats run", i, na, Some(Reason::StreamDown));
+        let mut i = base();
+        (i.cal.as_mut().unwrap().confirmed, i.run) = (false, failed(RunFailKind::Tags));
+        check("not confirmed beats run", i, na, Some(Reason::NotConfirmed));
+        let mut i = base();
+        i.cal.as_mut().unwrap().state = CalState::Degraded;
+        i.run = failed(RunFailKind::Tags);
+        check("degraded beats run", i, na, Some(Reason::Degraded));
+        let mut i = base();
+        (i.guard, i.run) = (Some(gv("Ok", "Compensated")), failed(RunFailKind::Gate));
+        check("run beats compensated", i, na, Some(Reason::GateFailed));
+        // an active run: auto-correcting, with its progress
+        let mut i = base();
+        i.run = Some(RunView { active: Some("capturing 3/9".into()), last_failed: None });
+        let s = derive(&i);
+        assert_eq!(s.detail, "calibration run: capturing 3/9");
+        check("active run", i, Health::AutoCorrecting, None);
+        // a long reason list is cut
+        let mut i = base();
+        i.run = Some(RunView { active: None, last_failed: Some((RunFailKind::Gate, "r".into(), vec!["x".repeat(500)])) });
+        assert!(derive(&i).detail.chars().count() < 340);
+    }
+
+    #[test]
+    fn classify_real_reasons() {
+        let c = |r: &[&str]| classify(false, &r.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        use RunFailKind::*;
+        // server: calib.rs take_captured_at / fail_camera
+        assert_eq!(c(&["capture: no frames within 60 s (stream)"]), Capture);
+        assert_eq!(c(&["capture: onvif: http: connection refused"]), Capture);
+        // vg360-calib calibrate.rs (unlinked cameras) and tags.rs tag_quality_gate
+        assert_eq!(c(&["no tags detected in 9 frame(s)"]), Tags);
+        // calib.rs outcomes_from: an unlinked camera's reason from the run's report.json
+        assert_eq!(c(&["not calibrated: no tags detected in 9 frame(s)"]), Tags);
+        assert_eq!(c(&["tags [3] detected but none link to the reference tag 1"]), Tags);
+        assert_eq!(c(&["all its tags [3, 4] were held out as checkpoints"]), Tags);
+        assert_eq!(c(&["only 1 tag(s) in the fit"]), Tags);
+        assert_eq!(c(&["tag corner RMS 3.20 px"]), Tags);
+        assert_eq!(c(&["checkpoint tag 7 edge +9.0 %", "tag corner RMS 3.20 px"]), Tags);
+        // gate failures that are not about the number or quality of tags
+        assert_eq!(c(&["checkpoint tag 7 edge +9.0 %"]), Gate);
+        assert_eq!(c(&["checkpoint tag 7 cameras disagree by 85 cm"]), Gate);
+        assert_eq!(c(&["not in the calibration output"]), Gate);
+        assert_eq!(c(&[]), Gate);
     }
 
     #[test]

@@ -390,7 +390,8 @@ pub(crate) fn update_health(app: &App, camera: &str, guard: Option<&Value>) {
         }
     };
     let cal = app.calib.as_ref().and_then(|c| c.health_view(camera));
-    let status = health::derive(&health::Inputs { stream_error, has_frame, guard, cal });
+    let run = app.calib.as_ref().and_then(|c| c.run_view(camera));
+    let status = health::derive(&health::Inputs { stream_error, has_frame, guard, cal, run });
     let prev = {
         let mut h = lk(&app.health);
         h.insert(camera.to_string(), status.clone())
@@ -827,6 +828,7 @@ pub(crate) fn run_taken(app: AppRef, taken: calib::Taken) {
                 "calibration-run-failed",
                 json!({"id": run.as_ref().map(|r| &r.id), "error": e, "outcomes": run.as_ref().map(|r| &r.outcomes)}),
             );
+            refresh_run_health(&app);
         }
     }
 }
@@ -879,6 +881,16 @@ fn calibration_worker(app: AppRef, frames: std::collections::BTreeMap<String, vg
         }
     }
     cal.finish_run(&r);
+    refresh_run_health(&app);
+}
+
+/// Re-evaluate every linked camera's health after a run changed state, so the console shows the outcome
+/// without waiting for the next frame (a camera that is down may not send one).
+fn refresh_run_health(app: &App) {
+    let Some(cal) = app.calib.as_ref() else { return };
+    for name in cal.linked_names() {
+        update_health(app, &name, None);
+    }
 }
 
 /// `POST /api/calibration/run/start|cancel` (engineers): Calibrate now.
@@ -896,10 +908,12 @@ async fn calib_run(
             // full-resolution stills from the cameras, on their own thread (site run mode only)
             #[cfg(feature = "cameras")]
             site::start_capture(&app);
+            refresh_run_health(&app);
         }),
         "cancel" => {
             cal.cancel_run();
             app.evidence.camera_event("site", "calibration-run-cancelled", json!({"by": who.name}));
+            refresh_run_health(&app);
             Ok(())
         }
         _ => return err(StatusCode::NOT_FOUND, "unknown action"),

@@ -104,6 +104,8 @@ pub struct Calibrations {
     pub uncalibrated: Mutex<BTreeMap<String, (String, String)>>,
     /// the latest calibration run (shown on the Calibration page; kept in `dir/run.json`)
     pub run: Mutex<Option<Run>>,
+    /// per site camera, its newest finished run's outcome (refreshed when a run finishes; health reads it every frame)
+    last_runs: Mutex<BTreeMap<String, LastRun>>,
     capture: Mutex<Option<Capture>>,
     next_epoch: AtomicU64,
     /// held by the one capture thread that is running (a thread of a cancelled run ends before the next starts)
@@ -221,6 +223,15 @@ pub struct Outcome {
     pub reasons: Vec<String>,
     #[serde(default)]
     pub record_sha256: Option<String>,
+}
+
+/// A camera's outcome in the newest finished run that has one.
+#[derive(Clone, Debug)]
+struct LastRun {
+    id: String,
+    finished_at: Option<String>,
+    result: OutcomeResult,
+    reasons: Vec<String>,
 }
 
 /// The result files of a calibration (in `dir`, and at the root of a run's folder).
@@ -635,6 +646,7 @@ impl Calibrations {
             links: links.to_vec(),
             uncalibrated: Mutex::new(uncalibrated),
             run: Mutex::new(None),
+            last_runs: Mutex::new(BTreeMap::new()),
             capture: Mutex::new(None),
             next_epoch: AtomicU64::new(1),
             capture_thread: Mutex::new(()),
@@ -642,6 +654,7 @@ impl Calibrations {
         };
         c.save();
         c.resume_run();
+        c.refresh_last_runs();
         Ok(c)
     }
 
@@ -714,6 +727,62 @@ impl Calibrations {
             alarm: check.and_then(|k| k["alarm"].as_bool()).unwrap_or(false),
             alarm_class: check.and_then(|k| k["alarm_class"].as_str()).map(str::to_string),
         })
+    }
+
+    /// The calibration runs as they matter to one camera (None: not a linked camera): the run in progress,
+    /// and the newest finished run's failure unless a later ok run or an engineer's confirmation cleared it.
+    pub fn run_view(&self, name: &str) -> Option<crate::health::RunView> {
+        if !self.links.iter().any(|(n, _)| n == name) {
+            return None;
+        }
+        let active = lk(&self.run).as_ref().and_then(|r| match r.phase.as_str() {
+            "capturing" => Some(format!("capturing {}/{}", r.captured.get(name).copied().unwrap_or(0), self.runs.snapshots)),
+            "calibrating" => Some("calibrating".to_string()),
+            _ => None,
+        });
+        let last = lk(&self.last_runs).get(name).cloned().filter(|l| l.result != OutcomeResult::Ok);
+        let last_failed = last.and_then(|l| {
+            // an engineer's confirmation after the run finished clears it
+            let confirmed_at = self.cams().get(name).and_then(|c| c.p.confirmed_at.clone());
+            let after = |a: &str, b: &Option<String>| match (parse_iso(a), b.as_deref().and_then(parse_iso)) {
+                (Some(x), Some(y)) => x > y,
+                _ => false,
+            };
+            if confirmed_at.as_deref().is_some_and(|c| after(c, &l.finished_at)) {
+                return None;
+            }
+            let kind = crate::health::classify(l.result == OutcomeResult::Failed, &l.reasons);
+            Some((kind, l.id, l.reasons))
+        });
+        Some(crate::health::RunView { active, last_failed })
+    }
+
+    /// The site camera names under calibration management.
+    pub fn linked_names(&self) -> Vec<String> {
+        self.links.iter().map(|(n, _)| n.clone()).collect()
+    }
+
+    /// Rebuild the per-camera last-outcome cache from the finished runs (the current one and `runs/`).
+    fn refresh_last_runs(&self) {
+        let mut all = self.runs();
+        if let Some(r) = lk(&self.run).clone() {
+            if !r.id.is_empty() && !all.iter().any(|a| a.id == r.id) {
+                all.push(r);
+            }
+        }
+        all.sort_by(|a, b| b.id.cmp(&a.id));
+        let mut m = BTreeMap::new();
+        for r in all.iter().filter(|r| r.phase == "done" || r.phase == "failed") {
+            for (cam, o) in &r.outcomes {
+                m.entry(cam.clone()).or_insert_with(|| LastRun {
+                    id: r.id.clone(),
+                    finished_at: r.finished_at.clone().or_else(|| Some(r.started_at.clone())),
+                    result: o.result,
+                    reasons: o.reasons.clone(),
+                });
+            }
+        }
+        *lk(&self.last_runs) = m;
     }
 
     /// One frame of a calibrated camera: every `every_s` of **server** time, a tamper check; returns the
@@ -1471,6 +1540,20 @@ impl Calibrations {
     /// Per site camera, from the `twin_cameras.json` a run produced in `run_dir`.
     fn outcomes_from(&self, run_dir: &Path) -> BTreeMap<String, Outcome> {
         let twin = read_twin(run_dir);
+        // vg360-calib says why a camera was left out ("no tags detected in 9 frame(s)", ...)
+        let report: Value = std::fs::read_to_string(run_dir.join("report.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null);
+        let unlinked = |id: &str| {
+            report["unlinked_cameras"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|u| u["camera"] == id)
+                .and_then(|u| u["reason"].as_str())
+                .map(|r| format!("not calibrated: {r}"))
+        };
         self.links
             .iter()
             .map(|(name, id)| {
@@ -1478,7 +1561,7 @@ impl Calibrations {
                     Err(e) => Outcome { result: OutcomeResult::Failed, reasons: vec![e.clone()], record_sha256: None },
                     Ok(v) if v["cameras"][id].is_null() => Outcome {
                         result: OutcomeResult::Failed,
-                        reasons: vec!["not in the calibration output".into()],
+                        reasons: vec![unlinked(id).unwrap_or_else(|| "not in the calibration output".into())],
                         record_sha256: None,
                     },
                     Ok(v) => {
@@ -1646,6 +1729,7 @@ impl Calibrations {
         run.promoted_at = Some(now_iso());
         self.save_run_dir(&run, &run_dir);
         self.update_active(&run);
+        self.refresh_last_runs();
         Ok((changed, run))
     }
 
@@ -1821,6 +1905,7 @@ impl Calibrations {
         // the snapshots are in runs/<id>/ now (calibrate keeps them, failed or not)
         let _ = std::fs::remove_dir_all(self.pending_dir());
         self.retain_runs();
+        self.refresh_last_runs();
     }
 
     /// After a restart: show the last run, and continue one that was capturing or calibrating from the
@@ -1957,7 +2042,7 @@ mod tests {
     fn health_of(c: &Calibrations, has_frame: bool) -> crate::health::Status {
         use crate::health::{derive, GuardView, Inputs};
         let g = GuardView { status: "Ok".into(), mode: "Aligned".into(), suspended: None, reference_ready: true };
-        derive(&Inputs { stream_error: None, has_frame, guard: Some(g), cal: c.health_view("S1") })
+        derive(&Inputs { stream_error: None, has_frame, guard: Some(g), cal: c.health_view("S1"), run: c.run_view("S1") })
     }
 
     #[test]
@@ -2292,6 +2377,61 @@ mod tests {
         assert_eq!(c.cams()["S2"].cam.c[0], 3.0);
         let (r, _) = c.run("20261210T010203Z").unwrap();
         assert_eq!(r.kept, vec!["S1".to_string()]);
+    }
+
+    #[test]
+    fn run_view_follows_the_runs_and_confirmations() {
+        use crate::health::RunFailKind;
+        let c = kept_setup("run-view", &["CAM-01", "CAM-02"]);
+        assert!(c.run_view("nope").is_none());
+        // the staged run (S1 failed capture, S2 ok) is not in the cache until a refresh
+        assert_eq!(c.run_view("S1").unwrap().last_failed, None);
+        c.refresh_last_runs();
+        let v = c.run_view("S1").unwrap();
+        assert_eq!(v.last_failed, Some((RunFailKind::Capture, "20261210T010203Z".into(), vec!["capture: no frames".into()])));
+        assert_eq!(c.run_view("S2").unwrap().last_failed, None);
+        // an engineer's confirmation after the run clears it
+        c.cams().get_mut("S1").unwrap().p.confirmed_at = Some("2000-01-01T00:00:00Z".into());
+        assert!(c.run_view("S1").unwrap().last_failed.is_some(), "a confirmation before the run does not");
+        c.cams().get_mut("S1").unwrap().p.confirmed_at = Some("2999-01-01T00:00:00Z".into());
+        assert_eq!(c.run_view("S1").unwrap().last_failed, None);
+        c.cams().get_mut("S1").unwrap().p.confirmed_at = None;
+        assert!(c.run_view("S1").unwrap().last_failed.is_some());
+        // a later ok run clears it
+        let mut later = c.runs().remove(0);
+        later.id = "20261211T000000Z".into();
+        later.outcomes.insert("S1".into(), Outcome { result: OutcomeResult::Ok, reasons: vec![], record_sha256: None });
+        c.save_run_dir(&later, &c.runs_dir().join(&later.id));
+        c.refresh_last_runs();
+        assert_eq!(c.run_view("S1").unwrap().last_failed, None);
+        // and a later needs-review run raises it again, as a tag problem
+        let mut newer = later.clone();
+        newer.id = "20261212T000000Z".into();
+        newer.outcomes.insert(
+            "S1".into(),
+            Outcome { result: OutcomeResult::NeedsReview, reasons: vec!["only 1 tag(s) in the fit".into()], record_sha256: None },
+        );
+        c.save_run_dir(&newer, &c.runs_dir().join(&newer.id));
+        c.refresh_last_runs();
+        assert_eq!(c.run_view("S1").unwrap().last_failed.unwrap().0, RunFailKind::Tags);
+    }
+
+    #[test]
+    fn run_view_shows_an_active_capture_and_a_failed_run() {
+        use crate::health::RunFailKind;
+        let (c, epoch, started) = two_cameras("run-view-active");
+        assert_eq!(c.run_view("S1").unwrap().active.as_deref(), Some("capturing 0/3"));
+        c.put_captured(epoch, "S1", (W as usize, H as usize), gray_frames(0), "rtsp").unwrap();
+        assert_eq!(c.run_view("S1").unwrap().active.as_deref(), Some("capturing 3/3"));
+        assert_eq!(c.run_view("S2").unwrap().active.as_deref(), Some("capturing 0/3"));
+        c.fail_camera(epoch, "S2", "capture: rtsp: no frame within 15 s");
+        let _ = c.take_captured_at(started + 61.0);
+        // S2 failed, S1 is calibrating (no GA here, so the test only looks at the phase set by take)
+        assert_eq!(c.run_view("S1").unwrap().active.as_deref(), Some("calibrating"));
+        c.finish_run(&Err("done".into()));
+        let v = c.run_view("S2").unwrap();
+        assert_eq!(v.active, None);
+        assert_eq!(v.last_failed.unwrap().0, RunFailKind::Capture);
     }
 
     #[test]
