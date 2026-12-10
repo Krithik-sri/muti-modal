@@ -12,6 +12,8 @@ engineer must confirm it before it is trusted, and it becomes invalid when the c
 - [Run the calibration](#run-the-calibration)
   - [In the console](#in-the-console)
   - [Offline](#offline)
+- [Capture sources](#capture-sources)
+- [Automatic calibration runs](#automatic-calibration-runs)
 - [What comes out](#what-comes-out)
 - [Use it on the site](#use-it-on-the-site)
 - [Confirm in the console](#confirm-in-the-console)
@@ -93,23 +95,30 @@ With `[calibration] ga = "ga_deck.json"` in `site.toml` (see [Use it on the site
 lay out the tags, keep the cameras still, and press **Calibrate now** on the **Calibration** page
 (engineers and admins). The server then:
 
-1. takes `snapshots` frames (default 9) from the own stream of every camera with `calibration = "<id>"`, `snapshot_every_s`
-   apart (default 2 s). The page shows the count per camera and refreshes itself; **Cancel** stops it;
+1. takes `snapshots` full-resolution stills (default 9) of every camera with `calibration = "<id>"`,
+   `snapshot_every_s` apart (default 2 s), from the sources described in [Capture sources](#capture-sources).
+   The page shows the count per camera and refreshes itself; **Cancel** stops it;
 2. scales the snapshots back to each camera's native size from the GA (`camera_mounts[].image_size`) if the
    decoder resizes the stream (`[decode]`);
 3. calibrates all cameras together in a background thread (lens estimate included). Detection keeps
-   running;
-4. moves the previous results and the snapshots to `<dir>/history/<time>/`, writes the new results, and
-   adopts them. Each camera whose record, reference or overlay changed is **PROPOSED by the engineer who
-   pressed Calibrate now**, so another engineer must confirm it; its guard reference is re-captured. A
-   camera the run could not place (no tag linked it to the others) is dropped from calibration: it shows
-   **NOT CALIBRATED** and its geometric alerts are recorded but not sounded.
+   running. The results and snapshots are first staged in `<dir>/runs/<id>/`; `<dir>` is not touched yet;
+4. promotes the run (a manual run is promoted at once, see [Automatic calibration runs](#automatic-calibration-runs)):
+   the previous results move to `<dir>/history/<time>/`, the new results are written and adopted. Each camera
+   whose record, reference or overlay changed is **PROPOSED by the engineer who pressed Calibrate now**, so
+   another engineer must confirm it; its guard reference is re-captured. A camera the run could not place (no
+   tag linked it to the others) is dropped from calibration: it shows **NOT CALIBRATED** and its geometric
+   alerts are recorded but not sounded.
+
+The **Calibration runs** card on the Calibration page lists the newest ten runs: when each started, whether it
+was manual or scheduled, each camera's outcome (ok, needs review or failed, with the reasons) and its overlay
+where there is one.
 
 Before the first run, the cameras show NOT CALIBRATED. (Without `ga`, the server expects vg360-calib's
 output in `dir`, and a missing `twin_cameras.json` or record is an error at start, as before.)
 
-If the run fails (for example no camera is linked to another through a shared tag), the current
-calibration stays as it was and the snapshots are kept in `history/` so the run can be repeated offline.
+If the run fails as a whole (for example no camera is linked to another through a shared tag), the current
+calibration stays as it was and the snapshots are kept in `<dir>/runs/<id>/snapshots/` so the run can be
+repeated offline. A camera that failed on its own keeps its calibration when the run is promoted.
 
 A run survives a restart of the server: the run (`<dir>/run.json`) and each snapshot as it is taken
 (`<dir>/pending/<camera>/`) are on disk. After a restart the page says "resumed after a restart", the
@@ -167,6 +176,80 @@ apart.
 On the notebook's synthetic deck (36 × 24 m, three cameras, known poses), the deck error of every camera is
 below the notebook's success threshold of 25 cm at the 90th percentile. In the run above it was 3–8 cm at
 the median and 7–23 cm at p90. The GA scale was recovered to within 0.2 %.
+
+## Capture sources
+
+The stills for a run come from each camera itself, at its native resolution, not from the server's own decoded
+frames (768 × 448 by default), where the AprilTags are too small. Each camera's `capture` setting in `site.toml`
+picks the source (see the [Administrator guide](administrator.md#cameras)):
+
+| `capture` | source |
+|---|---|
+| `auto` (default) | ONVIF snapshot; if there is none, a full-size RTSP grab; if that fails too, the server's live frames |
+| `onvif` | ONVIF snapshots only; the camera fails in the run with the reason |
+| `rtsp` | a separate, short-lived full-size RTSP stream only |
+| `stream` | the server's live frames, upscaled to full size (less detail) |
+
+With `auto`, each source that fails is skipped and the reason is noted; `onvif` and `rtsp` never fall back. The
+runs card shows the source each camera used.
+
+- **ONVIF snapshot**: the camera's ONVIF device service (`onvif_snapshot`, or the `onvif` host) gives the
+  snapshot address of its largest profile, and the JPEG is fetched from it with the camera's `user` and
+  password (Digest or Basic). Snapshots are optional, and many cameras do not offer them. The TP-Link Tapo
+  C320WS answers `GetSnapshotUri` with `ActionNotSupported`, so `auto` uses its RTSP stream instead.
+- **RTSP**: the camera's stream is opened at its full size for the length of the capture.
+- **Size**: the stills are taken at the size the GA sheet gives the camera (`camera_mounts[].image_size`), else
+  the live frame size, else `[decode]`. A still of another size is resized, and the run says so.
+- **Deadline**: each camera must deliver all its snapshots within `snapshots × snapshot_every_s + 60 s` of the
+  run's start. A camera that does not is failed (`capture: no frames within …`), and the run calibrates the
+  others. If no camera delivers, the run ends as failed.
+
+The ONVIF client only reads: it sends `GetCapabilities`, `GetProfiles` and `GetSnapshotUri`, and the HTTP GET of
+the snapshot. It never sends PTZ, imaging, relay, reboot or `Set*` requests.
+
+## Automatic calibration runs
+
+A run can also start on a schedule, without anyone at the console. The settings are in `[calibration]` of
+`site.toml` (see the [Administrator guide](administrator.md#rig-twin-and-deck-calibration)):
+
+- `auto_every_h`: start a run every this many hours. Absent or `0` means off; otherwise at least `0.01`. It needs
+  `ga`, and does nothing without it.
+- `auto_quiet_s`: no scheduled run in the first this many seconds after the server starts. Default `300`; `0` for none.
+
+The scheduler checks every 30 seconds. It never starts a run while another is capturing or calibrating, and the
+next run is due the given number of hours after the start of the last one (manual or scheduled). The Calibration
+page shows when the next run is due.
+
+**Staged runs.** A scheduled run calibrates into its own folder and waits there. It never replaces the confirmed
+calibration by itself. An engineer presses **Propose this run** on the run in the runs card
+(`POST /api/calibration/runs/<id>/propose`). That promotes the run: its results become the current ones, PROPOSED
+by that engineer, and another engineer confirms them as usual. The button appears on a finished run that has at
+least one camera calibrated ok and is not promoted yet. A manual run (**Calibrate now**) is promoted at once, so
+its cameras are proposed as soon as it finishes.
+
+Promotion checks the run's `manifest.json` first. If a file of the run changed on disk, the promotion is refused
+with `409`, and the run is left as it is.
+
+**Folder layout.** Each run is kept in `<dir>/runs/<id>/`. The id is the start time in UTC, for example
+`20261210T010203Z` (with `-2`, `-3`… when two runs start in the same second):
+
+```
+calib/runs/20261210T010203Z/
+  snapshots/CAM-01/frame_00.png    the full-resolution stills, per camera
+  twin_cameras.json, report.json   vg360-calib's results
+  deck_coverage.svg
+  overlay_CAM-01.png, reference_CAM-01.png
+  run.json                         the run: phase, outcomes, promotion
+  manifest.json                    SHA-256 of every other file in the folder
+```
+
+**A failed camera keeps its calibration.** When a run is promoted, a camera whose outcome is `failed` (its stills
+or its calibration failed) keeps its current record, overlay and reference. The run's `kept` list names those
+cameras, and the evidence log records them in `calibration-run-promoted`. A camera that needs review is adopted
+too, but it cannot be proposed or confirmed until its tags are fixed (see [Confirm in the console](#confirm-in-the-console)).
+
+**Retention.** Finished runs are kept: the newest 20, every promoted run, and every run started in the last 24
+hours. Older runs are deleted when a run finishes.
 
 ## What comes out
 
@@ -260,6 +343,8 @@ dir = "calib"                          # calibration results (vg360-calib's outp
 ga = "ga_deck.json"                    # the GA drawing: enables Calibrate now in the console
 snapshots = 9                          # frames per camera for Calibrate now (≥ 3)
 snapshot_every_s = 2.0                 # seconds between them
+auto_every_h = 24.0                    # optional: scheduled runs every 24 h (absent or 0: off; needs ga)
+auto_quiet_s = 300.0                   # no scheduled run in the first 300 s after start
 # ga = "ga.png"; ga_mounts = "mounts.json"   # or the GA sheet itself, vectorised at each run
 twin_tol_m = 1.0                       # Rig Twin vs calibration: largest mast mismatch for using twin zones
 tamper_model = "calib/tamper_model.json"   # optional: the notebook's SAM-trained tamper classifier
@@ -270,6 +355,7 @@ tol_m = 0.10                           # deck shift that invalidates a calibrati
 name = "RIG7-CAM01"
 url = "rtsp://…"
 calibration = "CAM-01"                 # this camera's id in twin_cameras.json
+capture = "auto"                      # calibration stills: auto, onvif, rtsp or stream (see Capture sources)
 twin_camera = "C1"                     # optional: deck zones from the Rig Twin (same plan frame as the GA)
 ```
 
@@ -418,7 +504,7 @@ right now, and if not, what should be done?
 | state | meaning |
 |---|---|
 | `OK` | the camera is calibrated, confirmed and in position |
-| `AUTO_CORRECTING` | the system is correcting on its own (waiting for the first frame, capturing the guard reference, a small move being compensated, realigning, or analytics paused while the guard re-checks the view). No action needed |
+| `AUTO_CORRECTING` | the system is correcting on its own (waiting for the first frame, capturing the guard reference, a small move being compensated, realigning, analytics paused while the guard re-checks the view, or a calibration run that is capturing or calibrating). No action needed |
 | `NEEDS_ASSISTANCE` | a person must act. The pill shows the reason, and the console shows the detail and the next step |
 
 The rules are checked in the order below, and the first match wins. A camera that is not calibrated is judged
@@ -434,9 +520,16 @@ on its stream and guard alone.
 | 6 | `NOT_CONFIRMED` | the calibration is proposed but not yet confirmed, was invalidated since its last confirmation, or was never confirmed | an engineer proposes and a second engineer confirms on the Calibration page |
 | 7 | `NOT_WATCHED` | tamper monitoring is off (no tamper reference) | provide the tamper reference image and reload |
 | 8 | `DEGRADED` | the calibration quality is degraded (blur or occlusion) | check the view, then re-propose and confirm |
+| 9 | `TOO_FEW_TAGS` | the newest calibration run with an outcome for the camera was short of AprilTags: too few seen, or no tag linked the camera to the others (the run's reasons name a tag) | make sure the permanent tags are visible, clean and lit, then press **Calibrate now** |
+| 10 | `GATE_FAILED` | the same run failed the calibration quality gate for another reason, such as a checkpoint tag off by too much or a missing output | check the calibration report (quality gate), fix the cause, then press **Calibrate now** |
+| 11 | `CAPTURE_FAILED` | the full-resolution stills of the camera could not be taken (the run's reasons start with `capture:`) | check the camera is reachable at full resolution (RTSP or ONVIF), then press **Calibrate now** |
 
-`AUTO_CORRECTING` carries no reason and no next step (`none: correcting automatically`). `OK` is shown only
-when the analytics run as calibrated.
+Rules 9 to 11 read the newest finished run that has a failed or needs-review outcome for the camera. They
+stop applying once an engineer confirms a calibration after that run finished. The detail reads
+`calibration run <id>: <reasons>` (cut to 300 characters).
+
+`AUTO_CORRECTING` carries no reason and no next step (`none: correcting automatically`); its detail says what is
+happening, for example `calibration run: capturing 3/9`. `OK` is shown only when the analytics run as calibrated.
 
 A calibration that is INVALID always outranks the engine's automatic compensation. A small knock that the
 camera guard compensates (`AUTO_CORRECTING`) still shows `MOVED_TOO_FAR` when the calibration is INVALID.
