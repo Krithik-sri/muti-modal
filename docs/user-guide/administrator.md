@@ -117,6 +117,11 @@ ignored.
   replaying recordings.
 - Credentials: `user` plus `password_file` (mode 600; the server refuses a file others can read), or
   `password_env`. Passwords never appear in URLs, logs or the console. **Settings** shows only the host.
+- `capture = "auto"` (default), `"onvif"`, `"rtsp"` or `"stream"`: where a calibration run takes its full-resolution
+  stills from. `auto` falls back from ONVIF to RTSP to the live frames; see [Capture sources](calibration.md#capture-sources).
+- `onvif_snapshot = "http://10.0.0.21:2020/onvif/device_service"`: the ONVIF device service for snapshots, for a camera given
+  by `url`. It must be `http://` or `https://`, with no credentials in it (put them in `user` and `password_file`). It defaults to
+  the `onvif` host of the camera. `capture = "onvif"` needs one of the two.
 - Zones: either `[[camera.zone]]` polygons in the camera's frame pixels (after scaling to `[decode]`
   width/height), with `px_per_metre` for distances; or `twin_camera` to take a deck model and zones from
   the Rig Twin. Not both.
@@ -207,6 +212,12 @@ dir`, `ga` and `tamper_model` are relative to site.toml, like the other paths. T
 written to the evidence log. FALL needs a deck-calibrated camera, because head height and tilt come from
 the camera model.
 
+In-app calibration runs take their settings from `[calibration]`: `ga` (the GA drawing, required; a sheet image also
+needs `ga_mounts`), `snapshots` (default 9, at least 3), `snapshot_every_s` (default 2.0, more than 0), `auto_every_h`
+(scheduled runs; absent or `0` is off, otherwise at least 0.01, and it needs `ga`) and `auto_quiet_s` (default 300, 0 or
+more: no scheduled run in the first seconds after start). A value out of range stops the server at start. See
+[Automatic calibration runs](calibration.md#automatic-calibration-runs).
+
 ## Camera guard
 
 Enabled by default. Each camera's first frames become its reference (`<state>/reference/<camera>.png`);
@@ -252,6 +263,17 @@ camera's guard reference at the confirmed pose.
   `{"t_unix": 1765280400.12, "camera": "RIG7-CAM03", "type": "calibration-health-changed", "data": {...}}`.
   `t_unix` is seconds since the Unix epoch. The file is append-only: the server never truncates or rotates it,
   so rotate it externally (for example with `logrotate`) if it grows too large.
+
+Calibration runs write these events too, for the site (camera `site`):
+
+- `calibration-run-started`: the run as it starts, manual or scheduled.
+- `calibration-run-finished`: the run's id, kind, manifest SHA-256 and each camera's outcome.
+- `calibration-run-promoted`: the run's id, who promoted it and the cameras that kept their calibration (`kept`). When the
+  promotion comes from **Propose this run**, it also lists the cameras that `changed`.
+- `calibration-run-failed`: the run's id and the error.
+- `calibration-run-cancelled`: who cancelled a capture.
+
+Each camera whose calibration a promotion changes also gets `calibration-proposed`.
 
 ## The state folder
 

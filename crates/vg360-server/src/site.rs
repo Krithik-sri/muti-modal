@@ -118,6 +118,33 @@ pub struct CalibrationSection {
     /// calibration accepted for moving the twin's zones into the GA frame
     #[serde(default = "twin_tol")]
     pub twin_tol_m: f64,
+    /// scheduled calibration runs every this many hours (needs `ga`); absent or 0: off
+    pub auto_every_h: Option<f64>,
+    /// no scheduled run in the first this many seconds after the server started
+    #[serde(default = "auto_quiet")]
+    pub auto_quiet_s: f64,
+}
+fn auto_quiet() -> f64 {
+    300.0
+}
+impl CalibrationSection {
+    fn check(&self) -> Result<(), String> {
+        if self.snapshots < 3 {
+            return Err("[calibration] snapshots: at least 3".into());
+        }
+        if !(self.snapshot_every_s.is_finite() && self.snapshot_every_s > 0.0) {
+            return Err("[calibration] snapshot_every_s must be more than 0".into());
+        }
+        if let Some(h) = self.auto_every_h {
+            if !h.is_finite() || (h != 0.0 && h < 0.01) {
+                return Err("[calibration] auto_every_h must be 0 (off) or at least 0.01".into());
+            }
+        }
+        if !(self.auto_quiet_s.is_finite() && self.auto_quiet_s >= 0.0) {
+            return Err("[calibration] auto_quiet_s must be 0 or more".into());
+        }
+        Ok(())
+    }
 }
 fn snapshots() -> usize {
     9
@@ -206,12 +233,34 @@ pub struct EvidenceSection {
     pub spool: Option<PathBuf>,
 }
 
+/// Where calibration runs take their full-resolution stills from (see snapshot.rs).
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureMode {
+    /// ONVIF snapshot if the camera has a device service, else a full-size RTSP grab, else the live stream
+    #[default]
+    Auto,
+    /// ONVIF snapshots only
+    Onvif,
+    /// a separate full-size RTSP stream only
+    Rtsp,
+    /// the server's own decoded live frames (upscaled)
+    Stream,
+}
+
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct CameraCfg {
     pub name: String,
     pub url: Option<String>,
     pub onvif: Option<String>,
+    /// calibration stills: auto (default), onvif, rtsp or stream
+    #[serde(default)]
+    pub capture: CaptureMode,
+    /// the camera's ONVIF device service URL for snapshots, e.g. `http://10.0.0.21:2020/onvif/device_service`
+    /// (http or https, no credentials in it). Defaults to the `onvif` device when that is set; use this with a
+    /// `url` camera. (Not named `onvif`: that key already means "find the stream through ONVIF".)
+    pub onvif_snapshot: Option<String>,
     /// ONVIF: which stream (default "colour": the pipeline's PPE and fire/smoke classifiers need colour)
     pub stream: Option<String>,
     pub user: Option<String>,
@@ -265,6 +314,183 @@ pub struct SiteCfg {
     pub cameras: Vec<CameraCfg>,
 }
 
+/// What the calibration capture sources (snapshot.rs) need to know about one camera.
+#[derive(Clone)]
+pub struct CamInfo {
+    pub name: String,
+    pub user: Option<String>,
+    pub password: Option<String>,
+    /// ONVIF device service URL for snapshots
+    pub onvif: Option<String>,
+    pub capture: CaptureMode,
+    /// the camera as the live reader opens it (a full-size RTSP grab opens its own copy)
+    pub camera: Camera,
+}
+
+impl std::fmt::Debug for CamInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CamInfo")
+            .field("name", &self.name)
+            .field("onvif", &self.onvif)
+            .field("capture", &self.capture)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+impl CamInfo {
+    pub fn new(camera: &Camera, onvif: Option<String>, capture: CaptureMode) -> CamInfo {
+        CamInfo {
+            name: camera.name.clone(),
+            user: camera.user.clone(),
+            password: camera.password.clone(),
+            onvif,
+            capture,
+            camera: camera.clone(),
+        }
+    }
+}
+
+/// An http(s) URL's authority holds `user@`: credentials do not belong in URLs.
+fn url_has_credentials(url: &str) -> bool {
+    url.split_once("://").map(|x| x.1).is_some_and(|r| r.split('/').next().unwrap_or("").contains('@'))
+}
+
+/// The ONVIF device service URL of a camera: `onvif_snapshot`, else the `onvif` device (a host or a URL).
+fn onvif_device_url(c: &CameraCfg) -> Option<String> {
+    if let Some(u) = &c.onvif_snapshot {
+        return Some(u.clone());
+    }
+    let d = c.onvif.as_ref()?;
+    Some(if d.starts_with("http://") || d.starts_with("https://") {
+        d.clone()
+    } else {
+        format!("http://{}/onvif/device_service", d.trim_end_matches('/'))
+    })
+}
+
+/// Capture info for every camera of a loaded site (`cams` as returned by [`load`]).
+pub fn cam_infos(cfg: &SiteCfg, cams: &[Camera]) -> Vec<CamInfo> {
+    cfg.cameras.iter().zip(cams).map(|(c, cam)| CamInfo::new(cam, onvif_device_url(c), c.capture)).collect()
+}
+
+/// What a calibration run's capture thread needs at run time: every camera's capture info and `[decode]`.
+pub struct CaptureCtx {
+    pub cams: Vec<CamInfo>,
+    pub decode: DecodeSection,
+}
+
+/// Start the capture thread of the calibration run in progress (a run just started, or resumed after a
+/// restart): full-resolution stills from each linked camera that has not delivered yet, see snapshot.rs.
+/// One thread per run: a thread of an earlier (cancelled) run ends at its next check, and this one waits
+/// for it before it starts. The thread also ends the run's capture: it checks the per-camera deadlines
+/// once a second, so a run does not wait forever for cameras that never give a frame.
+pub fn start_capture(app: &crate::AppRef) {
+    let Some(plan) = app.calib.as_ref().and_then(|c| c.capture_plan()) else { return };
+    if app.capture_ctx.get().is_none() {
+        return;
+    }
+    let Some(app) = app.me.upgrade() else { return };
+    let epoch = plan.epoch;
+    if let Err(e) =
+        std::thread::Builder::new().name("vg360 calibration capture".into()).spawn(move || capture_thread(&app, epoch))
+    {
+        eprintln!("calibration capture thread: {e}");
+    }
+}
+
+fn capture_thread(app: &crate::AppRef, epoch: u64) {
+    let (Some(cal), Some(ctx)) = (app.calib.as_ref(), app.capture_ctx.get()) else { return };
+    let _only_one = crate::calib::lk(&cal.capture_thread);
+    let Some(plan) = cal.capture_plan().filter(|p| p.epoch == epoch) else { return };
+    let ga_sizes: BTreeMap<String, (u32, u32)> = match cal.load_ga() {
+        Ok(ga) => ga["camera_mounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                let (w, h) = (m["image_size"][0].as_u64()?, m["image_size"][1].as_u64()?);
+                Some((m["camera_id"].as_str()?.to_string(), (u32::try_from(w).ok()?, u32::try_from(h).ok()?)))
+            })
+            .collect(),
+        Err(e) => {
+            eprintln!("calibration capture: GA drawing: {e} (using the live frame size)");
+            BTreeMap::new()
+        }
+    };
+    // every camera at once: one after another, the last of many cameras would miss its deadline
+    // (snapshots × every + 60 s from the run's start)
+    std::thread::scope(|s| {
+        let (plan, ga_sizes) = (&plan, &ga_sizes);
+        for (name, id) in &plan.cameras {
+            s.spawn(move || capture_one(app, cal, ctx, epoch, plan, ga_sizes, name, id));
+        }
+    });
+    // the rest (live-stream cameras) is taken from the frames; this loop enforces the deadlines
+    while cal.capture_alive(epoch) {
+        if let Some(t) = cal.take_captured() {
+            crate::run_taken(app.clone(), t);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// One camera of a run's capture: its snapshots from `snapshot::grab`, or the live frames.
+#[allow(clippy::too_many_arguments)]
+fn capture_one(
+    app: &crate::AppRef,
+    cal: &crate::calib::Calibrations,
+    ctx: &CaptureCtx,
+    epoch: u64,
+    plan: &crate::calib::CapturePlan,
+    ga_sizes: &BTreeMap<String, (u32, u32)>,
+    name: &str,
+    id: &str,
+) {
+    {
+        if !cal.capture_alive(epoch) {
+            return;
+        }
+        let Some(info) = ctx.cams.iter().find(|c| c.name == name) else {
+            cal.note_source(epoch, name, "stream (no capture info for this camera)");
+            return;
+        };
+        let size = ga_sizes
+            .get(id)
+            .copied()
+            .or_else(|| {
+                let live = crate::rd(&app.live.cams).get(name).map(|c| (c.size.0 as u32, c.size.1 as u32));
+                live.filter(|s| s.0 > 0 && s.1 > 0)
+            })
+            .or(ctx.decode.width.zip(ctx.decode.height))
+            .unwrap_or((768, 448));
+        eprintln!("calibration capture {name}: {} snapshots at {}x{} ({:?})", plan.snapshots, size.0, size.1, info.capture);
+        let r =
+            crate::snapshot::grab(info, info.capture, &ctx.decode, size, plan.snapshots, Duration::from_secs_f64(plan.every_s));
+        if !cal.capture_alive(epoch) {
+            return; // cancelled (or a newer run): the frames belong to nobody
+        }
+        match r {
+            Ok(g) => {
+                let src = crate::snapshot::describe(&g);
+                match g.frames {
+                    Some(fr) => {
+                        let (w, h) = fr.first().map_or((0, 0), |f| (f.w as usize, f.h as usize));
+                        let frames: Vec<Vec<u8>> = fr.into_iter().map(|f| f.data).collect();
+                        if let Err(e) = cal.put_captured(epoch, name, (w, h), frames, &src) {
+                            cal.fail_camera(epoch, name, &format!("capture: {e}"));
+                        }
+                    }
+                    // the live stream's own frames, taken by the frame path
+                    None => cal.note_source(epoch, name, &src),
+                }
+            }
+            Err(e) => cal.fail_camera(epoch, name, &format!("capture: {e}")),
+        }
+    }
+}
+
 fn owner_only(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -300,12 +526,7 @@ pub fn load(path: &Path) -> Result<(SiteCfg, Vec<Camera>, Vec<(String, CameraSit
         c.tamper_model = c.tamper_model.as_ref().map(|p| rel(p));
         c.ga = c.ga.as_ref().map(|p| rel(p));
         c.ga_mounts = c.ga_mounts.as_ref().map(|p| rel(p));
-        if c.snapshots < 3 {
-            return Err("[calibration] snapshots: at least 3".into());
-        }
-        if !(c.snapshot_every_s.is_finite() && c.snapshot_every_s > 0.0) {
-            return Err("[calibration] snapshot_every_s must be more than 0".into());
-        }
+        c.check()?;
     }
     if !(cfg.fps.is_finite() && cfg.fps > 0.0) {
         return Err("fps must be more than 0".into());
@@ -337,8 +558,19 @@ pub fn load(path: &Path) -> Result<(SiteCfg, Vec<Camera>, Vec<(String, CameraSit
             }
             _ => return Err(err("give one of `url` and `onvif`")),
         };
-        if url.split_once("://").map(|x| x.1).is_some_and(|r| r.split('/').next().unwrap_or("").contains('@')) {
+        if url_has_credentials(&url) {
             return Err(err("put the user and password in `user` and `password_file`, not in the URL"));
+        }
+        if let Some(u) = &c.onvif_snapshot {
+            if !(u.starts_with("http://") || u.starts_with("https://")) {
+                return Err(err("`onvif_snapshot` must be an http:// or https:// device service URL"));
+            }
+            if url_has_credentials(u) {
+                return Err(err("put the user and password in `user` and `password_file`, not in `onvif_snapshot`"));
+            }
+        }
+        if c.capture == CaptureMode::Onvif && onvif_device_url(c).is_none() {
+            return Err(err("capture = \"onvif\" needs `onvif_snapshot` (or an `onvif` device)"));
         }
         if [c.password.is_some(), c.password_file.is_some(), c.password_env.is_some()].iter().filter(|&&s| s).count() > 1 {
             return Err(err("give one of password, password_file, password_env"));
@@ -586,5 +818,54 @@ fn camera_loop(sources: &[Source], bell: &Arc<Bell>, period: Duration, app: &cra
                 };
             crate::lk(&app.status).insert(name, entry);
         }
+    }
+}
+
+/// Scheduled calibration runs (`[calibration] auto_every_h`, needs `ga`): a detached thread that lives as
+/// long as the process; every 30 s it starts a run when [`crate::calib::run_due`] says so. It never starts
+/// a run while one is active. Does nothing when the schedule is off.
+pub fn start_scheduler(app: &crate::AppRef) {
+    let Some(cal) = app.calib.as_ref() else { return };
+    if cal.runs.ga.is_none() || cal.runs.auto_h().is_none() {
+        return;
+    }
+    let Some(app) = app.me.upgrade() else { return };
+    let r = std::thread::Builder::new().name("vg360 calibration schedule".into()).spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(30));
+        let Some(cal) = app.calib.as_ref() else { return };
+        if cal.auto_due(crate::now()) {
+            // a panic must not end the schedule silently
+            match crate::catch_panic(|| crate::begin_run(&app, "scheduler", crate::calib::RunKind::Scheduled)) {
+                Ok(Ok(id)) => eprintln!("scheduled calibration run {id} started"),
+                Ok(Err(e)) => eprintln!("scheduled calibration run not started: {e}"),
+                Err(p) => eprintln!("scheduled calibration run panicked ({p}); the schedule continues"),
+            }
+        }
+    });
+    if let Err(e) = r {
+        eprintln!("calibration schedule thread: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn section(extra: &str) -> Result<(), String> {
+        let c: CalibrationSection = toml::from_str(&format!("dir = \"calib\"\n{extra}")).map_err(|e| e.to_string())?;
+        c.check()
+    }
+
+    #[test]
+    fn auto_schedule_config() {
+        let c: CalibrationSection = toml::from_str("dir = \"calib\"").unwrap();
+        assert!(c.auto_every_h.is_none() && c.auto_quiet_s == 300.0);
+        assert!(section("").is_ok());
+        assert!(section("auto_every_h = 0").is_ok());
+        assert!(section("auto_every_h = 24.0").is_ok());
+        assert!(section("auto_every_h = 0.001").is_err());
+        assert!(section("auto_every_h = -1.0").is_err());
+        assert!(section("auto_quiet_s = -1.0").is_err());
+        assert!(section("auto_quiet_s = 0.0").is_ok());
     }
 }

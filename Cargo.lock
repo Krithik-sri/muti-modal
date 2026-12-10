@@ -4174,10 +4174,13 @@ dependencies = [
  "cookie_store",
  "log",
  "percent-encoding",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "ureq-proto",
  "utf8-zero",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -4370,15 +4373,18 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "image",
+ "md-5",
  "rcgen",
  "rustls",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "tamserve-boxes",
  "tokio",
  "tokio-stream",
  "toml 0.9.12+spec-1.1.0",
+ "ureq",
  "vg360-calib",
  "vg360-engine",
  "vg360-evidence",
@@ -4498,6 +4504,15 @@ checksum = "d7d179596ff5ec0f6de4db64d54011bde6289cc49603d3a6e4ce3f329207ab88"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]

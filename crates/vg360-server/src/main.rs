@@ -37,6 +37,7 @@ mod health;
 mod live;
 #[cfg(feature = "cameras")]
 mod site;
+mod snapshot;
 mod tune;
 mod twin;
 
@@ -95,6 +96,10 @@ pub(crate) struct App {
     pub me: std::sync::Weak<App>,
     /// each camera's calibration-health verdict (see `update_health`)
     pub health: Mutex<BTreeMap<String, health::Status>>,
+    /// each site camera's capture info and `[decode]`, for the active capture of calibration runs
+    /// (set at start-up in site run mode, never in the others)
+    #[cfg(feature = "cameras")]
+    pub capture_ctx: std::sync::OnceLock<site::CaptureCtx>,
 }
 
 impl App {
@@ -141,6 +146,8 @@ impl App {
             security,
             calib,
             health: Mutex::new(BTreeMap::new()),
+            #[cfg(feature = "cameras")]
+            capture_ctx: std::sync::OnceLock::new(),
         })
     }
 }
@@ -383,7 +390,8 @@ pub(crate) fn update_health(app: &App, camera: &str, guard: Option<&Value>) {
         }
     };
     let cal = app.calib.as_ref().and_then(|c| c.health_view(camera));
-    let status = health::derive(&health::Inputs { stream_error, has_frame, guard, cal });
+    let run = app.calib.as_ref().and_then(|c| c.run_view(camera));
+    let status = health::derive(&health::Inputs { stream_error, has_frame, guard, cal, run });
     let prev = {
         let mut h = lk(&app.health);
         h.insert(camera.to_string(), status.clone())
@@ -431,9 +439,9 @@ pub(crate) fn process(app: &App, rgb: &Rgb, camera: &str, t: f64, source: FrameS
         }
         // Calibrate now: snapshots from the cameras' own streams; calibrated off the frame loop
         cal.capture_frame(camera, rgb);
-        if let Some(frames) = cal.take_captured() {
+        if let Some(taken) = cal.take_captured() {
             if let Some(me) = app.me.upgrade() {
-                std::thread::spawn(move || calibration_worker(me, frames));
+                std::thread::spawn(move || run_taken(me, taken));
             }
         }
     }
@@ -808,6 +816,23 @@ pub(crate) fn calibration_to_engine(app: &App, cam: &str, reset: bool, why: &str
     }
 }
 
+/// The end of a run's capture: calibrate the snapshots, or record that no camera delivered any.
+pub(crate) fn run_taken(app: AppRef, taken: calib::Taken) {
+    match taken {
+        calib::Taken::Frames(frames) => calibration_worker(app, frames),
+        calib::Taken::AllFailed(e) => {
+            eprintln!("calibration run failed: {e}");
+            let run = app.calib.as_ref().and_then(|c| calib::lk(&c.run).clone());
+            app.evidence.camera_event(
+                "site",
+                "calibration-run-failed",
+                json!({"id": run.as_ref().map(|r| &r.id), "error": e, "outcomes": run.as_ref().map(|r| &r.outcomes)}),
+            );
+            refresh_run_health(&app);
+        }
+    }
+}
+
 /// A calibration run's snapshots, calibrated in the background: the changed cameras (proposed by the
 /// engineer who started the run) get their new model in the engine and a fresh guard reference.
 fn calibration_worker(app: AppRef, frames: std::collections::BTreeMap<String, vg360_calib::calibrate::Frames>) {
@@ -818,24 +843,85 @@ fn calibration_worker(app: AppRef, frames: std::collections::BTreeMap<String, vg
             for l in lines {
                 eprintln!("calibration run: {l}");
             }
-            let who = calib::lk(&cal.run).as_ref().map(|r| r.started_by.clone()).unwrap_or_default();
-            for name in changed {
-                let state = cal.cams().get(name).map(|c| (c.id.clone(), c.p.clone()));
+            let run = calib::lk(&cal.run).clone();
+            let who = run.as_ref().map(|r| r.started_by.clone()).unwrap_or_default();
+            if let Some(r) = &run {
                 app.evidence.camera_event(
-                    name,
-                    "calibration-proposed",
-                    json!({"camera": name, "proposed_by": who, "source": "calibration run", "calibration": state.as_ref().map(|s| &s.0),
-                           "persisted": state.as_ref().map(|s| &s.1), "dropped": state.is_none()}),
+                    "site",
+                    "calibration-run-finished",
+                    json!({"id": r.id, "kind": r.kind, "manifest_sha256": r.manifest_sha256, "outcomes": r.outcomes}),
                 );
-                calibration_to_engine(&app, name, true, "calibration run");
+                if let Some(by) = &r.promoted_by {
+                    app.evidence.camera_event("site", "calibration-run-promoted", json!({"id": r.id, "by": by, "kept": r.kept}));
+                }
             }
+            announce_changed(&app, cal, changed, &who, "calibration run");
         }
         Err(e) => {
             eprintln!("calibration run failed: {e}");
-            app.evidence.camera_event("site", "calibration-run-failed", json!({"error": e}));
+            let run = calib::lk(&cal.run).clone();
+            let id = run.as_ref().map(|r| r.id.clone());
+            if let Some(r) = run.as_ref().filter(|r| r.manifest_sha256.is_some()) {
+                app.evidence.camera_event(
+                    "site",
+                    "calibration-run-finished",
+                    json!({"id": r.id, "kind": r.kind, "manifest_sha256": r.manifest_sha256, "outcomes": r.outcomes}),
+                );
+            }
+            app.evidence.camera_event("site", "calibration-run-failed", json!({"id": id, "error": e}));
         }
     }
     cal.finish_run(&r);
+    refresh_run_health(&app);
+}
+
+/// The cameras whose calibration changed (a run's results adopted as PROPOSED by `who`): evidence, and the
+/// engine gets the new model with a fresh guard reference.
+fn announce_changed(app: &App, cal: &calib::Calibrations, changed: &[String], who: &str, source: &str) {
+    for name in changed {
+        let state = cal.cams().get(name).map(|c| (c.id.clone(), c.p.clone()));
+        app.evidence.camera_event(
+            name,
+            "calibration-proposed",
+            json!({"camera": name, "proposed_by": who, "source": source, "calibration": state.as_ref().map(|s| &s.0),
+                   "persisted": state.as_ref().map(|s| &s.1), "dropped": state.is_none()}),
+        );
+        calibration_to_engine(app, name, true, source);
+    }
+}
+
+/// Start a calibration run (Calibrate now, or the schedule): evidence, the capture thread of the run, health.
+/// Returns the run's id.
+pub(crate) fn begin_run(app: &AppRef, who: &str, kind: calib::RunKind) -> Result<String, String> {
+    let cal = app.calib.as_ref().ok_or("no [calibration] on this site")?;
+    let v = cal.start_run(who, kind)?;
+    let id = v["id"].as_str().unwrap_or_default().to_string();
+    app.evidence.camera_event("site", "calibration-run-started", v);
+    // full-resolution stills from the cameras, on their own thread (site run mode only)
+    #[cfg(feature = "cameras")]
+    site::start_capture(app);
+    refresh_run_health(app);
+    Ok(id)
+}
+
+/// Promote a staged run's results (blocking): evidence, and the changed cameras to the engine.
+fn promote_run(app: &App, id: &str, who: &str) -> Result<(), String> {
+    let cal = app.calib.as_ref().ok_or("no [calibration] on this site")?;
+    let changed = cal.promote(id, who)?;
+    let kept = cal.run(id).map(|(r, _)| r.kept).unwrap_or_default();
+    app.evidence.camera_event("site", "calibration-run-promoted", json!({"id": id, "by": who, "kept": kept, "changed": changed}));
+    announce_changed(app, cal, &changed, who, "calibration run");
+    refresh_run_health(app);
+    Ok(())
+}
+
+/// Re-evaluate every linked camera's health after a run changed state, so the console shows the outcome
+/// without waiting for the next frame (a camera that is down may not send one).
+fn refresh_run_health(app: &App) {
+    let Some(cal) = app.calib.as_ref() else { return };
+    for name in cal.linked_names() {
+        update_health(app, &name, None);
+    }
 }
 
 /// `POST /api/calibration/run/start|cancel` (engineers): Calibrate now.
@@ -848,12 +934,11 @@ async fn calib_run(
         return err(StatusCode::NOT_FOUND, "no [calibration] on this site");
     };
     let r = match action.as_str() {
-        "start" => cal.start_run(&who.name).map(|v| {
-            app.evidence.camera_event("site", "calibration-run-started", v);
-        }),
+        "start" => begin_run(&app, &who.name, calib::RunKind::Manual).map(|_| ()),
         "cancel" => {
             cal.cancel_run();
             app.evidence.camera_event("site", "calibration-run-cancelled", json!({"by": who.name}));
+            refresh_run_health(&app);
             Ok(())
         }
         _ => return err(StatusCode::NOT_FOUND, "unknown action"),
@@ -861,6 +946,61 @@ async fn calib_run(
     match r {
         Ok(()) => axum::response::Redirect::to("/calibration").into_response(),
         Err(e) => err(StatusCode::CONFLICT, e),
+    }
+}
+
+/// `GET /api/calibration/runs`: every staged run, newest first.
+async fn runs_list(axum::Extension(app): axum::Extension<AppRef>) -> Response {
+    match app.calib.as_ref() {
+        Some(c) => Json(json!({"runs": c.runs()})).into_response(),
+        None => err(StatusCode::NOT_FOUND, "no [calibration] on this site"),
+    }
+}
+
+/// `GET /api/calibration/runs/{id}`: one run with its manifest.
+async fn run_get(
+    axum::Extension(app): axum::Extension<AppRef>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    match app.calib.as_ref().and_then(|c| c.run(&id)) {
+        Some((run, manifest)) => Json(json!({"run": run, "manifest": manifest})).into_response(),
+        None => err(StatusCode::NOT_FOUND, "no such run"),
+    }
+}
+
+/// `GET /api/calibration/runs/{id}/files/{name}`: a file of the run (png, json, svg).
+async fn run_file(
+    axum::Extension(app): axum::Extension<AppRef>,
+    axum::extract::Path((id, name)): axum::extract::Path<(String, String)>,
+) -> Response {
+    let ct = match name.rsplit('.').next() {
+        Some("png") => "image/png",
+        Some("json") => "application/json",
+        Some("svg") => "image/svg+xml",
+        _ => return err(StatusCode::NOT_FOUND, "no such file"),
+    };
+    let Some(p) = app.calib.as_ref().and_then(|c| c.run_file(&id, &name)) else {
+        return err(StatusCode::NOT_FOUND, "no such file");
+    };
+    match std::fs::read(&p) {
+        Ok(b) => ([(axum::http::header::CONTENT_TYPE, ct), (axum::http::header::CACHE_CONTROL, "no-cache")], b).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// `POST /api/calibration/runs/{id}/propose` (engineers): make a run's results the current, PROPOSED ones.
+async fn run_propose(
+    axum::Extension(app): axum::Extension<AppRef>,
+    axum::Extension(who): axum::Extension<auth::Identity>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if app.calib.is_none() {
+        return err(StatusCode::NOT_FOUND, "no [calibration] on this site");
+    }
+    match tokio::task::spawn_blocking(move || promote_run(&app, &id, &who.name)).await {
+        Ok(Ok(())) => axum::response::Redirect::to("/calibration").into_response(),
+        Ok(Err(e)) => err(StatusCode::CONFLICT, e),
+        Err(j) => err(StatusCode::INTERNAL_SERVER_ERROR, j.to_string()),
     }
 }
 
@@ -888,6 +1028,10 @@ fn router(app: AppRef) -> Router {
         .route("/api/calibration", get(calib_get))
         .route("/api/calibration/files/{name}", get(calib_file))
         .route("/api/calibration/run/{action}", post(calib_run))
+        .route("/api/calibration/runs", get(runs_list))
+        .route("/api/calibration/runs/{id}", get(run_get))
+        .route("/api/calibration/runs/{id}/files/{*name}", get(run_file))
+        .route("/api/calibration/runs/{id}/propose", post(run_propose))
         .route("/api/calibration/{cam}/{action}", post(calib_action))
         .route("/app.css", get(|| async { asset("text/css", include_str!("../static/app.css")) }))
         .route("/live.js", get(|| async { asset("text/javascript", include_str!("../static/live.js")) }))
@@ -1157,6 +1301,8 @@ fn main() {
                                 snapshots: c.snapshots,
                                 snapshot_every_s: c.snapshot_every_s,
                                 twin_tol_m: c.twin_tol_m,
+                                auto_every_h: c.auto_every_h,
+                                auto_quiet_s: c.auto_quiet_s,
                             },
                         )?;
                         for (name, _) in &links {
@@ -1184,7 +1330,9 @@ fn main() {
                     }
                     None => None,
                 };
+                let capture_ctx = site::CaptureCtx { cams: site::cam_infos(&cfg, &cams), decode: cfg.decode.clone() };
                 let app = App::new(e, ev, info, g, sec, calib);
+                let _ = app.capture_ctx.set(capture_ctx);
                 // the twin applied in the console last time, else the one named in site.toml
                 let saved = state.join("twin.json");
                 let twin_file = if saved.exists() { Some(saved) } else { cfg.twin.clone() };
@@ -1196,6 +1344,9 @@ fn main() {
                     eprintln!("Rig Twin {}: {r}", p.display());
                 }
                 let _cams = site::run(&cfg, cams, app.clone())?;
+                // a run that was capturing when the server stopped carries on with the cameras that lack snapshots
+                site::start_capture(&app);
+                site::start_scheduler(&app);
                 access::serve(router(app), &cfg.http.addr, tls)
             }
             Some("user") => user_cmd(&args),
@@ -1239,6 +1390,41 @@ mod tests {
 
     fn st(health: Health, reason: Option<Reason>, detail: &str) -> Status {
         Status { health, reason, detail: detail.into(), next_step: "n".into() }
+    }
+
+    /// The calibration routes' static and parameter segments (`runs`, `run`) must win over
+    /// `/api/calibration/{cam}/{action}`; same route strings as `router`, dummy handlers.
+    #[tokio::test]
+    async fn calibration_run_routes_win_over_camera_routes() {
+        let r = Router::new()
+            .route("/api/calibration/files/{name}", get(|| async { "file" }))
+            .route("/api/calibration/run/{action}", post(|| async { "run-action" }))
+            .route("/api/calibration/runs", get(|| async { "runs" }))
+            .route("/api/calibration/runs/{id}", get(|| async { "run" }))
+            .route("/api/calibration/runs/{id}/files/{*name}", get(|| async { "run-file" }))
+            .route("/api/calibration/runs/{id}/propose", post(|| async { "run-propose" }))
+            .route("/api/calibration/{cam}/{action}", post(|| async { "cam-action" }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(l, r).await.unwrap() });
+        let got = tokio::task::spawn_blocking(move || {
+            let u = |p: &str| format!("http://127.0.0.1:{port}{p}");
+            let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+            let g = |p: &str| agent.get(u(p)).call().unwrap().into_body().read_to_string().unwrap();
+            let po = |p: &str| agent.post(u(p)).send_empty().unwrap().into_body().read_to_string().unwrap();
+            [
+                g("/api/calibration/runs"),
+                g("/api/calibration/runs/X"),
+                g("/api/calibration/runs/X/files/overlay_A.png"),
+                g("/api/calibration/runs/X/files/snapshots/CAM/frame_01.png"),
+                po("/api/calibration/runs/X/propose"),
+                po("/api/calibration/run/start"),
+                po("/api/calibration/CAM-1/confirm"),
+            ]
+        })
+        .await
+        .unwrap();
+        assert_eq!(got, ["runs", "run", "run-file", "run-file", "run-propose", "run-action", "cam-action"]);
     }
 
     #[test]

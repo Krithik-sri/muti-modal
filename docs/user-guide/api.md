@@ -22,6 +22,9 @@ Every request needs a credential:
 | `/api/twin` | GET / POST | viewer / engineer (session) |
 | `/api/calibration` | GET | viewer and above (session): per calibrated camera its lifecycle, whether the tamper monitor watches it, the last check, and the run's `ga_skipped` |
 | `/api/calibration/<camera>/propose`, `/api/calibration/<camera>/confirm` | POST | engineer (session) |
+| `/api/calibration/runs`, `/api/calibration/runs/<id>` | GET | viewer and above (session): the staged runs, newest first; one run with its manifest |
+| `/api/calibration/runs/<id>/files/<name>` | GET | viewer and above (session): a file of a run (png, json or svg) |
+| `/api/calibration/runs/<id>/propose`, `/api/calibration/run/start`, `/api/calibration/run/cancel` | POST | engineer (session) |
 
 `POST /api/twin` answers `400` with `{"ok": false, "error": "..."}` for a twin that does not parse (for
 example a zero-sided `res`, a `fov` or `pitch` out of range, bad `calibration_points`) or does not fit the
@@ -129,3 +132,41 @@ with no verdict yet is absent.
 
 `GET /v1/cameras` (API key, or viewer and above) lists each camera's `status` and its `calibration_health` with the
 same shape as one entry of `/api/health`.
+
+## Calibration runs
+
+A run is the staged result of **Calibrate now** or of the schedule (see [Automatic calibration runs](calibration.md#automatic-calibration-runs)).
+
+- `GET /api/calibration/runs` returns `{"runs": [...]}`, newest first.
+- `GET /api/calibration/runs/<id>` returns `{"run": {...}, "manifest": {...}}`. The manifest maps each file of the run to its SHA-256. An unknown run answers `404`.
+- `GET /api/calibration/runs/<id>/files/<name>` returns one file: a top-level file (`overlay_CAM-01.png`, `twin_cameras.json`, `report.json`, `deck_coverage.svg`) or a still, `snapshots/<camera>/frame_00.png`. The content type follows the extension. Any other name answers `404`.
+- `POST /api/calibration/runs/<id>/propose` promotes a finished run: its results become the current ones, PROPOSED by the caller. It redirects to `/calibration` on success. It answers `409` with the reason when the run is unknown, its files changed on disk, or no camera calibrated ok.
+- `POST /api/calibration/run/start` starts **Calibrate now**, and `POST /api/calibration/run/cancel` cancels the capture in progress. Both answer `409` with the reason when refused (for example a run already in progress, or no `ga`).
+
+A run's `phase` is `capturing`, `calibrating`, `done`, `failed` or `cancelled`. `kind` is `manual` or `scheduled`. Each
+outcome's `result` is `ok`, `needs_review` or `failed`.
+
+```json
+{
+  "id": "20261210T010203Z",
+  "kind": "scheduled",
+  "phase": "done",
+  "started_by": "scheduler",
+  "started_at": "2026-12-10T01:02:03Z",
+  "finished_at": "2026-12-10T01:04:41Z",
+  "message": "staged as run 20261210T010203Z: not adopted until it is promoted",
+  "captured": {"RIG7-CAM01": 9, "RIG7-CAM03": 9},
+  "sources": {"RIG7-CAM01": "onvif 2560×1440", "RIG7-CAM03": "rtsp 2560×1440 (onvif: snapshot not supported)"},
+  "outcomes": {
+    "RIG7-CAM01": {"result": "ok", "reasons": [], "record_sha256": "3f2a…"},
+    "RIG7-CAM03": {"result": "failed", "reasons": ["capture: no frames within 78 s (rtsp: …)"], "record_sha256": null}
+  },
+  "manifest_sha256": "9c1e…",
+  "promoted_by": null,
+  "promoted_at": null,
+  "kept": []
+}
+```
+
+`promoted_by` and `promoted_at` are set once the run is promoted, and `kept` lists the cameras that kept their
+calibration because they failed in the run.

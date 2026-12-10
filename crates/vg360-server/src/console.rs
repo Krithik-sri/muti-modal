@@ -518,6 +518,18 @@ pub fn calibration(app: &App, who: &Identity) -> String {
         }
         b.push_str("</section>");
     }
+    if cal.runs.ga.is_some() {
+        let now = crate::now();
+        let schedule = match cal.runs.auto_h() {
+            None => "Automatic runs: off".to_string(),
+            Some(h) => match cal.next_auto_run(now) {
+                Some(t) if t > now => format!("Automatic runs: every {h} h; next in ~{} min", ((t - now) / 60.0).ceil()),
+                _ => format!("Automatic runs: every {h} h; next one is due now"),
+            },
+        };
+        let runs: Vec<crate::calib::Run> = cal.runs().into_iter().take(10).collect();
+        b.push_str(&runs_card(&runs, eng, &schedule, cal.link_ids(), &|id, f| cal.run_file(id, f).is_some()));
+    }
     if !st.is_null() {
         let _ = write!(
             b,
@@ -722,6 +734,77 @@ pub fn calibration(app: &App, who: &Identity) -> String {
     shell(app, who, "/calibration", &b)
 }
 
+/// The "Calibration runs" card: the newest runs with per-camera outcomes. `has_file(run id, file)` says
+/// whether a run's file exists (overlay links); `links` maps site cameras to calibration ids.
+pub fn runs_card(
+    runs: &[crate::calib::Run],
+    can_engineer: bool,
+    schedule: &str,
+    links: &[(String, String)],
+    has_file: &dyn Fn(&str, &str) -> bool,
+) -> String {
+    use crate::calib::OutcomeResult;
+    let mut b = format!(r#"<section class="card"><h3>Calibration runs</h3><p class="note">{}</p>"#, esc(schedule));
+    if runs.is_empty() {
+        b.push_str(r#"<p class="note">No runs yet.</p></section>"#);
+        return b;
+    }
+    b.push_str("<table><tr><th>run</th><th>kind</th><th>phase</th><th>started</th><th>cameras</th><th></th></tr>");
+    for r in runs {
+        let mut cams = String::new();
+        for (name, o) in &r.outcomes {
+            let (tone, word) = match o.result {
+                OutcomeResult::Ok => ("ok", "ok"),
+                OutcomeResult::NeedsReview => ("warn", "needs review"),
+                OutcomeResult::Failed => ("bad", "failed"),
+            };
+            let src = r.sources.get(name).map(|s| format!(" <small>{}</small>", esc(s))).unwrap_or_default();
+            let overlay = links
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, cid)| format!("overlay_{cid}.png"))
+                .filter(|f| has_file(&r.id, f))
+                .map(|f| {
+                    format!(r#" <a href="/api/calibration/runs/{}/files/{}" target="_blank">overlay</a>"#, esc(&r.id), esc(&f))
+                })
+                .unwrap_or_default();
+            let _ = write!(
+                cams,
+                r#"<div>{} <span class="pill {tone}" title="{}">{word}</span>{src}{overlay}</div>"#,
+                esc(name),
+                esc(&o.reasons.join("; "))
+            );
+        }
+        let kind = match r.kind {
+            crate::calib::RunKind::Manual => "manual",
+            crate::calib::RunKind::Scheduled => "scheduled",
+        };
+        let mut act = String::new();
+        if let Some(by) = &r.promoted_by {
+            let _ = write!(act, "proposed by {}", esc(by));
+        } else if can_engineer
+            && r.phase == "done"
+            && r.finished_at.is_some()
+            && r.outcomes.values().any(|o| o.result == OutcomeResult::Ok)
+        {
+            let _ = write!(
+                act,
+                r#"<form method="post" action="/api/calibration/runs/{}/propose" style="display:inline"><button title="make this run's results the current ones, proposed by you: another engineer confirms">Propose this run</button></form>"#,
+                esc(&r.id)
+            );
+        }
+        let _ = write!(
+            b,
+            "<tr><td><code>{}</code></td><td>{kind}</td><td>{}</td><td>{}</td><td>{cams}</td><td>{act}</td></tr>",
+            esc(&r.id),
+            esc(&r.phase),
+            esc(&r.started_at)
+        );
+    }
+    b.push_str("</table></section>");
+    b
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -729,6 +812,58 @@ mod tests {
 
     fn st(health: Health, reason: Option<Reason>, detail: &str) -> Status {
         Status { health, reason, detail: detail.into(), next_step: "Restore the camera feed".into() }
+    }
+
+    fn fixture_run(id: &str, phase: &str, results: &[(&str, crate::calib::OutcomeResult, &str)]) -> crate::calib::Run {
+        use crate::calib::{Outcome, Run, RunKind};
+        Run {
+            started_by: "ana".into(),
+            started_at: "2026-01-01T00:00:00Z".into(),
+            phase: phase.into(),
+            captured: Default::default(),
+            message: String::new(),
+            finished_at: (phase == "done").then(|| "2026-01-01T00:05:00Z".into()),
+            id: id.into(),
+            kind: RunKind::Scheduled,
+            sources: results.iter().map(|(n, ..)| (n.to_string(), "onvif".to_string())).collect(),
+            outcomes: results
+                .iter()
+                .map(|(n, r, why)| (n.to_string(), Outcome { result: *r, reasons: vec![why.to_string()], record_sha256: None }))
+                .collect(),
+            manifest_sha256: None,
+            promoted_by: None,
+            promoted_at: None,
+            kept: vec![],
+        }
+    }
+
+    #[test]
+    fn runs_card_pills_escaping_and_propose_button() {
+        use crate::calib::OutcomeResult::*;
+        let mut promoted = fixture_run("R3", "done", &[("c1", Ok, "")]);
+        promoted.promoted_by = Some("bo".into());
+        let runs = vec![
+            fixture_run("R1", "done", &[("c1", Ok, ""), ("c2", NeedsReview, "tags <b>few</b>"), ("c3", Failed, "no frames")]),
+            fixture_run("R2", "done", &[("c1", Failed, "x")]),
+            promoted,
+            fixture_run("R4", "capturing", &[("c1", Ok, "")]),
+        ];
+        let links = vec![("c1".to_string(), "CAL-1".to_string())];
+        let has = |id: &str, f: &str| id == "R1" && f == "overlay_CAL-1.png";
+        let eng = runs_card(&runs, true, "Automatic runs: every 24 h; next in ~5 min", &links, &has);
+        assert!(eng.contains("Automatic runs: every 24 h; next in ~5 min"), "{eng}");
+        assert!(
+            eng.contains(r#"class="pill ok""#) && eng.contains(r#"class="pill warn" title="tags &lt;b&gt;few&lt;/b&gt;""#),
+            "{eng}"
+        );
+        assert!(eng.contains(r#"class="pill bad""#) && !eng.contains("<b>few</b>"), "{eng}");
+        assert!(eng.contains("/api/calibration/runs/R1/files/overlay_CAL-1.png"), "{eng}");
+        assert!(eng.contains("/api/calibration/runs/R1/propose"), "{eng}");
+        assert!(!eng.contains("/runs/R2/propose") && !eng.contains("/runs/R3/propose") && !eng.contains("/runs/R4/propose"));
+        assert!(eng.contains("proposed by bo"));
+        let view = runs_card(&runs, false, "Automatic runs: off", &links, &has);
+        assert!(!view.contains("Propose this run") && view.contains("Automatic runs: off"));
+        assert!(runs_card(&[], true, "x", &links, &has).contains("No runs yet"));
     }
 
     #[test]

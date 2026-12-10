@@ -308,6 +308,8 @@ mod tests {
         assert!(a.identify(Some(&tok), None).is_none());
         assert_eq!(required("POST", "/api/twin"), Some(Role::Engineer));
         assert_eq!(required("POST", "/api/calibration/CAM-1/confirm"), Some(Role::Engineer));
+        assert_eq!(required("POST", "/api/calibration/runs/X/propose"), Some(Role::Engineer));
+        assert_eq!(required("GET", "/api/calibration/runs"), Some(Role::Viewer));
         assert_eq!(required("GET", "/login"), None);
         assert!(allowed(&who, "POST", Role::Api), "an operator may push frames");
         assert!(same_origin(Some("rig7:8443"), Some("https://rig7:8443"), None));
