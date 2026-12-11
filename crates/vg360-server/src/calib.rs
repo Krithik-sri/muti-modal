@@ -223,6 +223,18 @@ pub struct Run {
     /// cameras that failed in this run and kept their current calibration when it was promoted
     #[serde(default)]
     pub kept: Vec<String>,
+    /// the site cameras the run covers (a re-fit: one); empty: every linked camera
+    #[serde(default)]
+    pub cameras: Vec<String>,
+    /// what started it (a re-fit: "manual", "drift", ...)
+    #[serde(default)]
+    pub trigger: Option<String>,
+    /// a re-fit: sha256 of `twin_cameras.json` when it started (promotion is refused once that changed)
+    #[serde(default)]
+    pub base_twin_sha256: Option<String>,
+    /// started by a trigger: staged only, never promoted by itself
+    #[serde(default)]
+    pub auto: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +243,18 @@ pub enum RunKind {
     #[default]
     Manual,
     Scheduled,
+    /// one camera re-fitted against the permanent tags
+    Refit,
+}
+
+/// Whether a finished run is promoted by the calibration itself (proposed by its starter): manual runs
+/// and re-fits an engineer asked for; scheduled runs and triggered re-fits wait for `promote`.
+fn auto_promotes(r: &Run) -> bool {
+    match r.kind {
+        RunKind::Manual => true,
+        RunKind::Scheduled => false,
+        RunKind::Refit => !r.auto,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +272,9 @@ pub struct Outcome {
     pub reasons: Vec<String>,
     #[serde(default)]
     pub record_sha256: Option<String>,
+    /// a re-fit: {delta, rms_px, tags_used, motion_from}
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refit: Option<Value>,
 }
 
 /// A camera's outcome in the newest finished run that has one.
@@ -761,11 +788,15 @@ impl Calibrations {
         if !self.links.iter().any(|(n, _)| n == name) {
             return None;
         }
-        let active = lk(&self.run).as_ref().and_then(|r| match r.phase.as_str() {
-            "capturing" => Some(format!("capturing {}/{}", r.captured.get(name).copied().unwrap_or(0), self.runs.snapshots)),
-            "calibrating" => Some("calibrating".to_string()),
-            _ => None,
-        });
+        let active =
+            lk(&self.run).as_ref().filter(|r| r.cameras.is_empty() || r.cameras.iter().any(|c| c == name)).and_then(|r| match r
+                .phase
+                .as_str()
+            {
+                "capturing" => Some(format!("capturing {}/{}", r.captured.get(name).copied().unwrap_or(0), self.runs.snapshots)),
+                "calibrating" => Some("calibrating".to_string()),
+                _ => None,
+            });
         let last = lk(&self.last_runs).get(name).cloned().filter(|l| l.result != OutcomeResult::Ok);
         let last_failed = last.and_then(|l| {
             // an engineer's confirmation after the run finished clears it
@@ -1137,6 +1168,46 @@ impl Calibrations {
 
     /// Start a run (Calibrate now): snapshots are taken from the cameras' own streams from the next frames.
     pub fn start_run(&self, who: &str, kind: RunKind) -> Result<Value, String> {
+        let msg = format!(
+            "taking {} snapshots per camera, {} s apart: keep the cameras still and the AprilTags on the deck",
+            self.runs.snapshots, self.runs.snapshot_every_s
+        );
+        self.begin(who, kind, vec![], None, None, false, msg)
+    }
+
+    /// Start a re-fit of one camera against the permanent tags (`manual`: an engineer asked, so the result is
+    /// promoted at once; else a trigger started it and the result is only staged). The camera needs a
+    /// current calibration (its record is the starting point).
+    #[allow(dead_code)] // used by the console and the drift trigger
+    pub fn start_refit(&self, name: &str, who: &str, manual: bool, trigger: &str) -> Result<Value, String> {
+        if self.runs.ga.is_none() {
+            return Err("no GA drawing ([calibration] ga): calibrate offline with vg360-calib".into());
+        }
+        if !self.links.iter().any(|(n, _)| n == name) {
+            return Err(format!("{name}: no calibration is linked to this camera"));
+        }
+        if !self.cams().contains_key(name) {
+            return Err(format!("{name}: not calibrated: run Calibrate now first"));
+        }
+        let base = file_sha(&self.dir.join("twin_cameras.json"));
+        let msg = format!(
+            "re-fitting {name} against the permanent tags: taking {} snapshots, {} s apart",
+            self.runs.snapshots, self.runs.snapshot_every_s
+        );
+        self.begin(who, RunKind::Refit, vec![name.to_string()], Some(trigger.to_string()), base, !manual, msg)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin(
+        &self,
+        who: &str,
+        kind: RunKind,
+        cameras: Vec<String>,
+        trigger: Option<String>,
+        base_twin_sha256: Option<String>,
+        auto: bool,
+        message: String,
+    ) -> Result<Value, String> {
         if self.runs.ga.is_none() {
             return Err("no GA drawing ([calibration] ga): calibrate offline with vg360-calib".into());
         }
@@ -1147,15 +1218,12 @@ impl Calibrations {
         if run.as_ref().is_some_and(|r| r.phase == "capturing" || r.phase == "calibrating") {
             return Err("a calibration run is already in progress".into());
         }
-        let r = Run {
+        let mut r = Run {
             started_by: who.into(),
             started_at: now_iso(),
             phase: "capturing".into(),
-            captured: self.links.iter().map(|(n, _)| (n.clone(), 0)).collect(),
-            message: format!(
-                "taking {} snapshots per camera, {} s apart: keep the cameras still and the AprilTags on the deck",
-                self.runs.snapshots, self.runs.snapshot_every_s
-            ),
+            captured: BTreeMap::new(),
+            message,
             finished_at: None,
             id: self.new_run_id(),
             kind,
@@ -1165,13 +1233,31 @@ impl Calibrations {
             promoted_by: None,
             promoted_at: None,
             kept: vec![],
+            cameras,
+            trigger,
+            base_twin_sha256,
+            auto,
         };
+        r.captured = self.run_cameras(&r).into_iter().map(|(n, _)| (n, 0)).collect();
         *lk(&self.capture) = Some(Capture::new(self.next_epoch.fetch_add(1, Ordering::SeqCst), crate::now()));
         let _ = std::fs::remove_dir_all(self.pending_dir());
         self.save_run(&r);
         let v = serde_json::to_value(&r).unwrap_or_default();
         *run = Some(r);
         Ok(v)
+    }
+
+    /// (site camera, calibration id) of the cameras a run covers: its `cameras`, or every linked one.
+    fn run_cameras(&self, r: &Run) -> Vec<(String, String)> {
+        self.links.iter().filter(|(n, _)| r.cameras.is_empty() || r.cameras.contains(n)).cloned().collect()
+    }
+
+    /// The cameras of the run in progress (every linked one when there is none).
+    fn active_cameras(&self) -> Vec<(String, String)> {
+        match lk(&self.run).as_ref() {
+            Some(r) => self.run_cameras(r),
+            None => self.links.clone(),
+        }
     }
 
     /// Whether a run is capturing or calibrating.
@@ -1224,7 +1310,8 @@ impl Calibrations {
     /// One frame of a linked camera's own stream while a run is capturing: kept every `snapshot_every_s`
     /// of server time, and written to `dir/pending/<camera>/`.
     pub fn capture_frame(&self, name: &str, rgb: &vg360_engine::vg360_core::imageops::Rgb) {
-        if !self.links.iter().any(|(n, _)| n == name) {
+        let cams = self.active_cameras();
+        if !cams.iter().any(|(n, _)| n == name) {
             return;
         }
         let mut g = lk(&self.capture);
@@ -1273,10 +1360,10 @@ impl Calibrations {
 
     /// The cameras the capture thread of the run in progress still has to serve (None: no run capturing).
     pub fn capture_plan(&self) -> Option<CapturePlan> {
+        let cams = self.active_cameras();
         let g = lk(&self.capture);
         let c = g.as_ref()?;
-        let cameras = self
-            .links
+        let cameras = cams
             .iter()
             .filter(|(n, _)| {
                 c.frames.get(n).map_or(0, |f| f.len()) < self.runs.snapshots
@@ -1305,9 +1392,10 @@ impl Calibrations {
         frames: Vec<Vec<u8>>,
         source: &str,
     ) -> Result<(), String> {
+        let cams = self.active_cameras();
         let mut g = lk(&self.capture);
         let c = g.as_mut().filter(|c| c.epoch == epoch).ok_or("the capture is over")?;
-        if !self.links.iter().any(|(n, _)| n == name) || c.failed.contains_key(name) {
+        if !cams.iter().any(|(n, _)| n == name) || c.failed.contains_key(name) {
             return Err(format!("{name}: not capturing"));
         }
         if frames.len() < self.runs.snapshots || frames.iter().any(|f| f.len() != size.0 * size.1 || f.is_empty()) {
@@ -1374,7 +1462,7 @@ impl Calibrations {
             for (n, why) in items {
                 r.outcomes.insert(
                     n.clone(),
-                    Outcome { result: OutcomeResult::Failed, reasons: vec![why.clone()], record_sha256: None },
+                    Outcome { result: OutcomeResult::Failed, reasons: vec![why.clone()], record_sha256: None, refit: None },
                 );
             }
             self.save_run(r);
@@ -1393,6 +1481,7 @@ impl Calibrations {
     fn take_captured_at(&self, now: f64) -> Option<Taken> {
         // (the run lock is never taken while the capture lock is held, as start_run takes them the other way)
         let sources = lk(&self.run).as_ref().map(|r| r.sources.clone()).unwrap_or_default();
+        let cams = self.active_cameras();
         let deadline = self.deadline_s();
         let (newly, taken) = {
             let mut g = lk(&self.capture);
@@ -1400,7 +1489,7 @@ impl Calibrations {
             let done = |c: &Capture, n: &String| c.frames.get(n).map_or(0, |f| f.len()) >= self.runs.snapshots;
             let mut newly = vec![];
             if now - c.started > deadline {
-                for (n, _) in &self.links {
+                for (n, _) in &cams {
                     if !done(c, n) && !c.failed.contains_key(n) {
                         let src = sources.get(n).cloned().unwrap_or_else(|| "stream".into());
                         let why = format!("capture: no frames within {deadline:.0} s ({src})");
@@ -1409,14 +1498,14 @@ impl Calibrations {
                     }
                 }
             }
-            let ready = self.links.iter().all(|(n, _)| done(c, n) || c.failed.contains_key(n));
+            let ready = cams.iter().all(|(n, _)| done(c, n) || c.failed.contains_key(n));
             (newly, if ready { g.take() } else { None })
         };
         self.record_failed(&newly);
         let c = taken?;
         let mut out = BTreeMap::new();
         let mut excluded = vec![];
-        for (name, id) in &self.links {
+        for (name, id) in &cams {
             match (c.frames.get(name), c.size.get(name)) {
                 (Some(f), Some(&(w, h))) if f.len() >= self.runs.snapshots && !c.failed.contains_key(name) => {
                     out.insert(id.clone(), vg360_calib::calibrate::Frames { w, h, frames: f.clone() });
@@ -1491,28 +1580,11 @@ impl Calibrations {
         &self,
         mut frames: BTreeMap<String, vg360_calib::calibrate::Frames>,
     ) -> Result<(Vec<String>, Vec<String>), String> {
-        let ga = self.load_ga()?;
-        // the decoder may scale the stream ([decode] width/height); the GA's camera_mounts give each
-        // camera's native size: scale the snapshots back so focal lengths and tag sizes are native
-        let mut lines = vec![];
-        for m in ga["camera_mounts"].as_array().into_iter().flatten() {
-            let (Some(id), Some(w), Some(h)) =
-                (m["camera_id"].as_str(), m["image_size"][0].as_u64(), m["image_size"][1].as_u64())
-            else {
-                continue;
-            };
-            if let Some(fr) = frames.get_mut(id) {
-                if (fr.w as u64, fr.h as u64) != (w, h) {
-                    lines.push(format!("{id}: snapshots {}×{} scaled to the GA's {w}×{h}", fr.w, fr.h));
-                    for g in fr.frames.iter_mut() {
-                        let img =
-                            image::GrayImage::from_raw(fr.w as u32, fr.h as u32, std::mem::take(g)).ok_or("bad snapshot")?;
-                        *g = image::imageops::resize(&img, w as u32, h as u32, image::imageops::FilterType::Triangle).into_raw();
-                    }
-                    (fr.w, fr.h) = (w as usize, h as usize);
-                }
-            }
+        if lk(&self.run).as_ref().is_some_and(|r| r.kind == RunKind::Refit) {
+            return self.refit(frames);
         }
+        let ga = self.load_ga()?;
+        let mut lines = rescale_to_ga(&ga, &mut frames)?;
         // keep the snapshots first, so a failed run can be repeated offline (vg360-calib calibrate --frames ...)
         let mut run = lk(&self.run).clone().unwrap_or_else(|| Run {
             started_by: "vg360-calib".into(),
@@ -1529,6 +1601,10 @@ impl Calibrations {
             promoted_by: None,
             promoted_at: None,
             kept: vec![],
+            cameras: vec![],
+            trigger: None,
+            base_twin_sha256: None,
+            auto: false,
         });
         if run.id.is_empty() {
             run.id = self.new_run_id();
@@ -1565,7 +1641,10 @@ impl Calibrations {
                 run.outcomes = frames
                     .keys()
                     .map(|id| {
-                        (name_of(id), Outcome { result: OutcomeResult::Failed, reasons: vec![e.clone()], record_sha256: None })
+                        (
+                            name_of(id),
+                            Outcome { result: OutcomeResult::Failed, reasons: vec![e.clone()], record_sha256: None, refit: None },
+                        )
                     })
                     .collect();
                 Err(why)
@@ -1577,8 +1656,129 @@ impl Calibrations {
         result?;
         lines.push(format!("{:.1} s; staged in {}", t0.elapsed().as_secs_f64(), run_dir.display()));
         // a manual run is proposed by its starter at once; a scheduled run waits for `promote`
-        let changed = if run.kind == RunKind::Manual { self.promote_inner(&run.id, &run.started_by, false)?.0 } else { vec![] };
+        let changed = if auto_promotes(&run) { self.promote_inner(&run.id, &run.started_by, false)?.0 } else { vec![] };
         Ok((lines, changed))
+    }
+
+    /// The re-fit run's one camera: its frames (by calibration id) are fitted against the permanent tags
+    /// into `dir/runs/<id>/` (a complete result set: the other cameras' files are copied from `dir`);
+    /// `dir` itself is untouched until the run is promoted. Same return as [`Self::calibrate`].
+    fn refit(&self, mut frames: BTreeMap<String, vg360_calib::calibrate::Frames>) -> Result<(Vec<String>, Vec<String>), String> {
+        let mut run = lk(&self.run).clone().ok_or("no re-fit run")?;
+        let run_dir = self.runs_dir().join(&run.id);
+        let cams = self.run_cameras(&run);
+        let (name, id) = cams.first().cloned().ok_or("re-fit: no camera")?;
+        let outcome_failed = |why: &str| Outcome {
+            result: OutcomeResult::Failed,
+            reasons: vec![if why.starts_with("re-fit: ") { why.to_string() } else { format!("re-fit: {why}") }],
+            record_sha256: None,
+            refit: None,
+        };
+        let t0 = std::time::Instant::now();
+        let mut lines = vec![];
+        let produced = (|| -> Result<(Vec<String>, vg360_calib::refit::RefitSite), String> {
+            let ga = self.load_ga()?;
+            lines = rescale_to_ga(&ga, &mut frames)?;
+            if frames.len() != 1 || !frames.contains_key(&id) {
+                return Err(format!("re-fit: expected the snapshots of {name} ({id}) only"));
+            }
+            // keep the snapshots first, so a failed run can be repeated offline
+            for (cid, fr) in &frames {
+                let d = run_dir.join("snapshots").join(cid);
+                std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+                for (i, g) in fr.frames.iter().enumerate() {
+                    if let Some(img) = image::GrayImage::from_raw(fr.w as u32, fr.h as u32, g.clone()) {
+                        let _ = img.save(d.join(format!("frame_{i:02}.png")));
+                    }
+                }
+            }
+            let twin = read_twin(&self.dir)?;
+            let size = twin["cameras"][&id]["calibration"]["image_size"].clone();
+            let reference = image::open(self.dir.join(format!("reference_{id}.png")))
+                .ok()
+                .map(|i| i.to_luma8())
+                .filter(|g| size[0].as_u64() == Some(g.width() as u64) && size[1].as_u64() == Some(g.height() as u64));
+            let site = vg360_calib::refit::refit_site(
+                &twin,
+                &ga,
+                &id,
+                &frames[&id],
+                reference.as_ref().map(|g| g.as_raw().as_slice()),
+                &vg360_calib::refit::RefitOpts::default(),
+            )?;
+            let l = vg360_calib::refit::write_refit_outputs(&site, &run_dir)?;
+            // a complete result set: whatever else the current calibration has and the run does not
+            for f in std::fs::read_dir(&self.dir).map_err(|e| e.to_string())?.flatten() {
+                let (p, n) = (f.path(), f.file_name().to_string_lossy().to_string());
+                let extra = n == "ga_check.png" || n == "ga_deck_vectorised.json";
+                if p.is_file() && (is_result_file(&n) || extra) && !run_dir.join(&n).exists() {
+                    std::fs::copy(&p, run_dir.join(&n)).map_err(|e| format!("{n}: {e}"))?;
+                }
+            }
+            Ok((l, site))
+        })();
+        let result = match produced {
+            Ok((l, site)) => {
+                lines.extend(l);
+                let c = &site.cam;
+                let refit = json!({"delta": serde_json::to_value(&c.delta).unwrap_or_default(), "rms_px": c.fit.rms_px,
+                                   "tags_used": c.tags_used, "motion_from": c.motion_from});
+                let o = if c.reasons.is_empty() {
+                    Outcome {
+                        result: OutcomeResult::Ok,
+                        reasons: vec![],
+                        record_sha256: Some(record_sha(&site.twin["cameras"][&id])),
+                        refit: Some(refit),
+                    }
+                } else {
+                    Outcome {
+                        result: OutcomeResult::NeedsReview,
+                        reasons: c.reasons.clone(),
+                        record_sha256: None,
+                        refit: Some(refit),
+                    }
+                };
+                run.outcomes.insert(name.clone(), o);
+                Ok(())
+            }
+            Err(e) => {
+                run.outcomes.insert(name.clone(), outcome_failed(&e));
+                Err(format!(
+                    "{e} (snapshots kept in {}; the current calibration is unchanged)",
+                    run_dir.join("snapshots").display()
+                ))
+            }
+        };
+        self.seal_run(&mut run, &run_dir);
+        self.update_active(&run);
+        result?;
+        lines.push(format!("{:.1} s; staged in {}", t0.elapsed().as_secs_f64(), run_dir.display()));
+        let changed = if auto_promotes(&run) { self.promote_inner(&run.id, &run.started_by, false)?.0 } else { vec![] };
+        Ok((lines, changed))
+    }
+
+    /// The newest finished re-fit of `name` that is ready to be promoted: done, ok, not promoted, newer than
+    /// the camera's confirmation, and staged against the calibration that is current now. (run id, its outcome's
+    /// `refit` data)
+    #[allow(dead_code)] // used by health
+    pub fn staged_refit(&self, name: &str) -> Option<(String, Value)> {
+        let cur = file_sha(&self.dir.join("twin_cameras.json"));
+        let confirmed_at = self.cams().get(name).and_then(|c| c.p.confirmed_at.clone());
+        let r = self.runs().into_iter().find(|r| {
+            r.kind == RunKind::Refit && r.cameras.iter().any(|c| c == name) && (r.phase == "done" || r.phase == "failed")
+        })?;
+        let o = r.outcomes.get(name)?;
+        let fresh = match (&confirmed_at, r.finished_at.as_deref().and_then(parse_iso)) {
+            (Some(c), Some(f)) => parse_iso(c).is_none_or(|c| f >= c),
+            _ => true,
+        };
+        (r.phase == "done"
+            && o.result == OutcomeResult::Ok
+            && r.promoted_by.is_none()
+            && fresh
+            && cur.is_some()
+            && r.base_twin_sha256 == cur)
+            .then(|| (r.id.clone(), o.refit.clone().unwrap_or(Value::Null)))
     }
 
     fn runs_dir(&self) -> PathBuf {
@@ -1618,11 +1818,14 @@ impl Calibrations {
             .iter()
             .map(|(name, id)| {
                 let o = match &twin {
-                    Err(e) => Outcome { result: OutcomeResult::Failed, reasons: vec![e.clone()], record_sha256: None },
+                    Err(e) => {
+                        Outcome { result: OutcomeResult::Failed, reasons: vec![e.clone()], record_sha256: None, refit: None }
+                    }
                     Ok(v) if v["cameras"][id].is_null() => Outcome {
                         result: OutcomeResult::Failed,
                         reasons: vec![unlinked(id).unwrap_or_else(|| "not in the calibration output".into())],
                         record_sha256: None,
+                        refit: None,
                     },
                     Ok(v) => {
                         let rec = &v["cameras"][id];
@@ -1633,9 +1836,14 @@ impl Calibrations {
                                 .flatten()
                                 .filter_map(|r| r.as_str().map(String::from))
                                 .collect();
-                            Outcome { result: OutcomeResult::NeedsReview, reasons, record_sha256: None }
+                            Outcome { result: OutcomeResult::NeedsReview, reasons, record_sha256: None, refit: None }
                         } else {
-                            Outcome { result: OutcomeResult::Ok, reasons: vec![], record_sha256: Some(record_sha(rec)) }
+                            Outcome {
+                                result: OutcomeResult::Ok,
+                                reasons: vec![],
+                                record_sha256: Some(record_sha(rec)),
+                                refit: None,
+                            }
                         }
                     }
                 };
@@ -1711,6 +1919,11 @@ impl Calibrations {
             .find(|r| r != "run.json" && r != "manifest.json" && !manifest.contains_key(r))
         {
             return Err(changed_err(&extra));
+        }
+        if let (RunKind::Refit, Some(b)) = (run.kind, &run.base_twin_sha256) {
+            if file_sha(&self.dir.join("twin_cameras.json")).as_ref() != Some(b) {
+                return Err(format!("the calibration changed since re-fit {id} was staged: re-fit again"));
+            }
         }
         let ok: Vec<&String> = run.outcomes.iter().filter(|(_, o)| o.result == OutcomeResult::Ok).map(|(n, _)| n).collect();
         if need_ok && ok.is_empty() {
@@ -1977,7 +2190,7 @@ impl Calibrations {
         }
         if self.runs.ga.is_some() && (r.phase == "capturing" || r.phase == "calibrating") {
             let (mut frames, mut size) = (BTreeMap::new(), BTreeMap::new());
-            for (name, _) in &self.links {
+            for (name, _) in &self.run_cameras(&r) {
                 let mut v = vec![];
                 let mut files: Vec<PathBuf> = std::fs::read_dir(self.pending_dir().join(name))
                     .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "png")).collect())
@@ -2013,6 +2226,29 @@ impl Calibrations {
         }
         *lk(&self.run) = Some(r);
     }
+}
+
+/// The decoder may scale the stream ([decode] width/height); the GA's camera_mounts give each camera's
+/// native size: scale the snapshots back so focal lengths and tag sizes are native. Returns notes.
+fn rescale_to_ga(ga: &Value, frames: &mut BTreeMap<String, vg360_calib::calibrate::Frames>) -> Result<Vec<String>, String> {
+    let mut lines = vec![];
+    for m in ga["camera_mounts"].as_array().into_iter().flatten() {
+        let (Some(id), Some(w), Some(h)) = (m["camera_id"].as_str(), m["image_size"][0].as_u64(), m["image_size"][1].as_u64())
+        else {
+            continue;
+        };
+        if let Some(fr) = frames.get_mut(id) {
+            if (fr.w as u64, fr.h as u64) != (w, h) {
+                lines.push(format!("{id}: snapshots {}×{} scaled to the GA's {w}×{h}", fr.w, fr.h));
+                for g in fr.frames.iter_mut() {
+                    let img = image::GrayImage::from_raw(fr.w as u32, fr.h as u32, std::mem::take(g)).ok_or("bad snapshot")?;
+                    *g = image::imageops::resize(&img, w as u32, h as u32, image::imageops::FilterType::Triangle).into_raw();
+                }
+                (fr.w, fr.h) = (w as usize, h as usize);
+            }
+        }
+    }
+    Ok(lines)
 }
 
 /// A colour frame as gray at the calibration's resolution (None: the frame's buffer does not match its size).
@@ -2374,6 +2610,10 @@ mod tests {
             promoted_by: None,
             promoted_at: None,
             kept: vec![],
+            cameras: vec![],
+            trigger: None,
+            base_twin_sha256: None,
+            auto: false,
         };
         c.seal_run(&mut run, &run_dir);
         run
@@ -2418,10 +2658,19 @@ mod tests {
             promoted_by: None,
             promoted_at: None,
             kept: vec![],
+            cameras: vec![],
+            trigger: None,
+            base_twin_sha256: None,
+            auto: false,
         };
         run.outcomes.insert(
             "S1".into(),
-            Outcome { result: OutcomeResult::Failed, reasons: vec!["capture: no frames".into()], record_sha256: None },
+            Outcome {
+                result: OutcomeResult::Failed,
+                reasons: vec!["capture: no frames".into()],
+                record_sha256: None,
+                refit: None,
+            },
         );
         c.seal_run(&mut run, &run_dir);
         c
@@ -2472,7 +2721,9 @@ mod tests {
         // a later ok run clears it
         let mut later = c.runs().remove(0);
         later.id = "20261211T000000Z".into();
-        later.outcomes.insert("S1".into(), Outcome { result: OutcomeResult::Ok, reasons: vec![], record_sha256: None });
+        later
+            .outcomes
+            .insert("S1".into(), Outcome { result: OutcomeResult::Ok, reasons: vec![], record_sha256: None, refit: None });
         c.save_run_dir(&later, &c.runs_dir().join(&later.id));
         c.refresh_last_runs();
         assert_eq!(c.run_view("S1").unwrap().last_failed, None);
@@ -2481,7 +2732,12 @@ mod tests {
         newer.id = "20261212T000000Z".into();
         newer.outcomes.insert(
             "S1".into(),
-            Outcome { result: OutcomeResult::NeedsReview, reasons: vec!["only 1 tag(s) in the fit".into()], record_sha256: None },
+            Outcome {
+                result: OutcomeResult::NeedsReview,
+                reasons: vec!["only 1 tag(s) in the fit".into()],
+                record_sha256: None,
+                refit: None,
+            },
         );
         c.save_run_dir(&newer, &c.runs_dir().join(&newer.id));
         c.refresh_last_runs();
@@ -2590,8 +2846,192 @@ mod tests {
         let old = r#"{"started_by":"omar","started_at":"2026-01-01T00:00:00Z","phase":"done","captured":{"S1":3},"message":"m","finished_at":null}"#;
         let r: Run = serde_json::from_str(old).unwrap();
         assert!(r.id.is_empty() && r.kind == RunKind::Manual && r.outcomes.is_empty() && r.promoted_by.is_none());
+        assert!(r.cameras.is_empty() && r.trigger.is_none() && r.base_twin_sha256.is_none() && !r.auto);
+        assert_eq!(serde_json::to_value(RunKind::Refit).unwrap(), json!("refit"));
         assert_eq!(serde_json::to_value(RunKind::Scheduled).unwrap(), json!("scheduled"));
         assert_eq!(serde_json::to_value(OutcomeResult::NeedsReview).unwrap(), json!("needs_review"));
+    }
+
+    /// Two confirmed cameras (S1 -> CAM-01, S2 -> CAM-02) in `dir`, in-app runs of 3 snapshots.
+    fn refit_setup(tag: &str) -> Calibrations {
+        let c = kept_setup(tag, &["CAM-01", "CAM-02"]);
+        for n in ["S1", "S2"] {
+            c.propose(n, "alice").unwrap();
+            c.confirm(n, "bob").unwrap();
+        }
+        c
+    }
+
+    /// A staged re-fit of S1 (CAM-01 moved to x = 2), a complete result set, against the current twin.
+    fn stage_refit(c: &Calibrations, id: &str, auto: bool) -> Run {
+        let run_dir = c.runs_dir().join(id);
+        std::fs::create_dir_all(run_dir.join("snapshots/CAM-01")).unwrap();
+        let v = json!({"schema": "vg360.twin-cameras/v1", "site": {"site": "test"}, "report": null,
+                       "cameras": {"CAM-01": record("CAM-01", 2.0, "PROPOSED"), "CAM-02": record("CAM-02", 0.0, "PROPOSED")}});
+        std::fs::write(run_dir.join("twin_cameras.json"), v.to_string()).unwrap();
+        scene(2).save(run_dir.join("reference_CAM-01.png")).unwrap();
+        scene(2).save(run_dir.join("overlay_CAM-01.png")).unwrap();
+        for f in ["reference_CAM-02.png", "overlay_CAM-02.png"] {
+            std::fs::copy(c.dir.join(f), run_dir.join(f)).unwrap();
+        }
+        scene(1).save(run_dir.join("snapshots/CAM-01/frame_00.png")).unwrap();
+        let mut run = Run {
+            started_by: "pat".into(),
+            started_at: now_iso(),
+            phase: "done".into(),
+            captured: BTreeMap::new(),
+            message: String::new(),
+            finished_at: Some(now_iso()),
+            id: id.into(),
+            kind: RunKind::Refit,
+            sources: BTreeMap::new(),
+            outcomes: BTreeMap::new(),
+            manifest_sha256: None,
+            promoted_by: None,
+            promoted_at: None,
+            kept: vec![],
+            cameras: vec!["S1".into()],
+            trigger: Some("drift".into()),
+            base_twin_sha256: file_sha(&c.dir.join("twin_cameras.json")),
+            auto,
+        };
+        run.outcomes.insert(
+            "S1".into(),
+            Outcome {
+                result: OutcomeResult::Ok,
+                reasons: vec![],
+                record_sha256: None,
+                refit: Some(json!({"rms_px": 0.4, "tags_used": [1, 2, 3], "motion_from": "tags"})),
+            },
+        );
+        c.seal_run(&mut run, &run_dir);
+        run
+    }
+
+    #[test]
+    fn a_refit_run_captures_only_its_camera() {
+        let c = refit_setup("refit-capture");
+        let v = c.start_refit("S1", "omar", true, "manual").unwrap();
+        assert_eq!(
+            (v["kind"].as_str(), v["cameras"][0].as_str(), v["trigger"].as_str()),
+            (Some("refit"), Some("S1"), Some("manual"))
+        );
+        assert!(v["base_twin_sha256"].is_string() && v["message"].as_str().unwrap().contains("re-fitting S1"));
+        assert_eq!(lk(&c.run).as_ref().unwrap().captured.keys().collect::<Vec<_>>(), vec!["S1"]);
+        let plan = c.capture_plan().unwrap();
+        assert_eq!(plan.cameras, vec![("S1".to_string(), "CAM-01".to_string())]);
+        let (size, epoch) = ((W as usize, H as usize), plan.epoch);
+        // the other camera's frames are ignored, and it cannot be delivered
+        for _ in 0..5 {
+            c.capture_frame("S2", &rgb(&scene(3)));
+        }
+        assert!(lk(&c.capture).as_ref().unwrap().frames.is_empty());
+        assert!(c.put_captured(epoch, "S2", size, gray_frames(0), "x").is_err());
+        assert_eq!(c.run_view("S1").unwrap().active.as_deref(), Some("capturing 0/3"));
+        assert_eq!(c.run_view("S2").unwrap().active, None);
+        // the deadline fails nobody else, and S1 alone completes the capture
+        let started = lk(&c.capture).as_ref().unwrap().started;
+        c.put_captured(epoch, "S1", size, gray_frames(0), "onvif").unwrap();
+        let Some(Taken::Frames(f)) = c.take_captured_at(started + 1.0) else { panic!("S1 is all there is to wait for") };
+        assert_eq!(f.keys().collect::<Vec<_>>(), vec!["CAM-01"]);
+        assert!(lk(&c.run).as_ref().unwrap().outcomes.is_empty());
+        assert_eq!(c.run_view("S2").unwrap().active, None);
+    }
+
+    #[test]
+    fn a_refit_deadline_fails_only_its_camera() {
+        let c = refit_setup("refit-deadline");
+        c.start_refit("S2", "omar", true, "manual").unwrap();
+        let started = lk(&c.capture).as_ref().unwrap().started;
+        let Some(Taken::AllFailed(m)) = c.take_captured_at(started + 100.0) else { panic!("S2 timed out") };
+        assert!(m.contains("S2") && !m.contains("S1"), "{m}");
+        let r = lk(&c.run).clone().unwrap();
+        assert_eq!(r.outcomes.keys().collect::<Vec<_>>(), vec!["S2"]);
+    }
+
+    #[test]
+    fn a_refit_is_refused_without_a_calibration_a_camera_or_when_busy() {
+        let c = kept_setup("refit-refused", &["CAM-02"]);
+        c.propose("S2", "alice").unwrap();
+        let e = c.start_refit("S1", "omar", true, "manual").unwrap_err();
+        assert_eq!(e, "S1: not calibrated: run Calibrate now first");
+        assert!(c.start_refit("NOPE", "omar", true, "manual").is_err());
+        c.start_refit("S2", "omar", true, "manual").unwrap();
+        assert_eq!(c.start_refit("S2", "omar", true, "manual").unwrap_err(), "a calibration run is already in progress");
+        assert_eq!(c.start_run("omar", RunKind::Manual).unwrap_err(), "a calibration run is already in progress");
+        // no GA: refused like start_run
+        let (dir, state) = setup("refit-no-ga", record("CAM-01", 0.0, "PROPOSED"));
+        let c = load(&dir, &state);
+        c.propose("S1", "alice").unwrap();
+        assert!(c.start_refit("S1", "omar", true, "manual").unwrap_err().contains("no GA drawing"));
+    }
+
+    #[test]
+    fn promoting_a_refit_re_proposes_only_its_camera() {
+        let c = refit_setup("refit-promote");
+        let run = stage_refit(&c, "20261211T000000Z", true);
+        let (id, other_ref) = (run.id.clone(), file_sha(&c.dir.join("reference_CAM-02.png")));
+        let s2_sha = c.cams()["S2"].p.record_sha256.clone();
+        let s2_by = c.cams()["S2"].p.confirmed_by.clone();
+        let hit = c.staged_refit("S1").unwrap();
+        assert_eq!(hit.0, id);
+        assert_eq!(hit.1["motion_from"], "tags");
+        assert!(c.staged_refit("S2").is_none());
+        assert_eq!(c.promote(&id, "pat").unwrap(), vec!["S1".to_string()]);
+        assert_eq!(c.cams()["S1"].p.proposed_by.as_deref(), Some("pat"));
+        assert!(c.cams()["S1"].p.confirmed_by.is_none());
+        assert_eq!(c.cams()["S1"].cam.c[0], 2.0);
+        // the other camera is untouched: still confirmed, same record and files
+        assert_eq!(c.cams()["S2"].p.confirmed_by, s2_by);
+        assert_eq!(c.cams()["S2"].p.record_sha256, s2_sha);
+        assert_eq!(file_sha(&c.dir.join("reference_CAM-02.png")), other_ref);
+        assert!(c.cams()["S2"].p.confirmed_by.as_deref() == Some("bob"));
+        // promoted: no longer staged
+        assert!(c.staged_refit("S1").is_none());
+    }
+
+    #[test]
+    fn a_refit_staged_against_an_older_calibration_is_stale() {
+        let c = refit_setup("refit-stale");
+        let run = stage_refit(&c, "20261211T000000Z", false);
+        assert!(c.staged_refit("S1").is_some());
+        // somebody promoted another run meanwhile: the twin changed
+        let mut v = read_twin(&c.dir).unwrap();
+        v["site"]["site"] = json!("changed");
+        std::fs::write(c.dir.join("twin_cameras.json"), v.to_string()).unwrap();
+        assert!(c.staged_refit("S1").is_none());
+        let e = c.promote(&run.id, "pat").unwrap_err();
+        assert!(e.contains("changed since re-fit") && e.contains("re-fit again"), "{e}");
+        // nothing was moved
+        assert!(!c.dir.join("history").exists() || std::fs::read_dir(c.dir.join("history")).unwrap().count() == 0);
+    }
+
+    #[test]
+    fn a_refit_before_the_cameras_confirmation_is_not_staged() {
+        let c = refit_setup("refit-old");
+        let mut run = stage_refit(&c, "20261211T000000Z", true);
+        run.finished_at = Some("2000-01-01T00:00:00Z".into());
+        c.save_run_dir(&run, &c.runs_dir().join(&run.id));
+        assert!(c.staged_refit("S1").is_none(), "the confirmation is newer than the re-fit");
+        run.finished_at = Some("2999-01-01T00:00:00Z".into());
+        c.save_run_dir(&run, &c.runs_dir().join(&run.id));
+        assert!(c.staged_refit("S1").is_some());
+        run.outcomes.get_mut("S1").unwrap().result = OutcomeResult::NeedsReview;
+        c.save_run_dir(&run, &c.runs_dir().join(&run.id));
+        assert!(c.staged_refit("S1").is_none());
+    }
+
+    #[test]
+    fn only_manual_runs_and_requested_refits_promote_themselves() {
+        let c = refit_setup("refit-auto");
+        let mut r = stage_refit(&c, "20261211T000000Z", false);
+        assert!(auto_promotes(&r), "an engineer's re-fit");
+        r.auto = true;
+        assert!(!auto_promotes(&r), "a triggered re-fit waits for promote");
+        r.kind = RunKind::Manual;
+        assert!(auto_promotes(&r));
+        r.kind = RunKind::Scheduled;
+        assert!(!auto_promotes(&r));
     }
 
     #[test]

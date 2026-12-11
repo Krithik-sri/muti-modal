@@ -778,6 +778,7 @@ pub fn runs_card(
         let kind = match r.kind {
             crate::calib::RunKind::Manual => "manual",
             crate::calib::RunKind::Scheduled => "scheduled",
+            crate::calib::RunKind::Refit => "re-fit",
         };
         let mut act = String::new();
         if let Some(by) = &r.promoted_by {
@@ -828,12 +829,18 @@ mod tests {
             sources: results.iter().map(|(n, ..)| (n.to_string(), "onvif".to_string())).collect(),
             outcomes: results
                 .iter()
-                .map(|(n, r, why)| (n.to_string(), Outcome { result: *r, reasons: vec![why.to_string()], record_sha256: None }))
+                .map(|(n, r, why)| {
+                    (n.to_string(), Outcome { result: *r, reasons: vec![why.to_string()], record_sha256: None, refit: None })
+                })
                 .collect(),
             manifest_sha256: None,
             promoted_by: None,
             promoted_at: None,
             kept: vec![],
+            cameras: vec![],
+            trigger: None,
+            base_twin_sha256: None,
+            auto: false,
         }
     }
 
