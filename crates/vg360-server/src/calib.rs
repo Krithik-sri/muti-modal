@@ -1870,7 +1870,11 @@ impl Calibrations {
                     Outcome {
                         result: OutcomeResult::Ok,
                         reasons: vec![],
-                        record_sha256: Some(record_sha(&site.twin["cameras"][&id])),
+                        // the record as written (and as `adopt` will read it back), not the in-memory value
+                        record_sha256: read_twin(&run_dir)
+                            .ok()
+                            .map(|v| record_sha(&v["cameras"][&id]))
+                            .or_else(|| Some(record_sha(&site.twin["cameras"][&id]))),
                         refit: Some(refit),
                     }
                 } else {
