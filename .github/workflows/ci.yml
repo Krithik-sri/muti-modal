@@ -46,7 +46,7 @@ jobs:
         with: { python-version: "3.12" }
       - uses: dtolnay/rust-toolchain@stable
       - run: pip install numpy scipy shapely matplotlib opencv-contrib-python-headless requests torch torchvision --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
-      - run: python tools/calib_synthetic.py /tmp/calib_syn --ba --drawing
+      - run: python tools/calib_synthetic.py /tmp/calib_syn --ba --drawing --move CAM-02:1.5,-0.8,0.3,0.05,-0.03,0
       # the same deck bent by barrel distortion (k1 -0.25): the plumb-line lens estimate must recover it
       - run: python tools/calib_synthetic.py /tmp/calib_syn_dist --k1 -0.25
       - run: VG360_CALIB_DATA=/tmp/calib_syn VG360_CALIB_DATA_DIST=/tmp/calib_syn_dist cargo test --release -p vg360-calib --locked --test synthetic -- --ignored --nocapture

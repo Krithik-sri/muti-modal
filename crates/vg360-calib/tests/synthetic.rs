@@ -226,3 +226,117 @@ fn calibrates_a_barrel_distorted_deck_and_recovers_the_lens() {
         assert!((c.lens.k1 - k1_true).abs() < 0.05, "{cid}: k1 {:+.3} vs true {k1_true:+.3}", c.lens.k1);
     }
 }
+
+fn truth_cam(v: &Value, size: (u32, u32)) -> Cam {
+    Cam {
+        f: v["f"].as_f64().unwrap(),
+        r: m3(&v["R"]),
+        c: V3::new(v["C"][0].as_f64().unwrap(), v["C"][1].as_f64().unwrap(), v["C"][2].as_f64().unwrap()),
+        size,
+    }
+}
+
+fn rot_deg(r: &M3) -> f64 {
+    ((r.trace() - 1.0) / 2.0).clamp(-1.0, 1.0).acos().to_degrees()
+}
+
+/// A moved camera (`tools/calib_synthetic.py DIR --move CAM-02:1.5,-0.8,0.3,0.05,-0.03,0` writes DIR_moved/CAM-02):
+/// the re-fit against the permanent tags must measure the bump against the old reference median, and
+/// a camera that did not move must come out of its own base frames with no motion.
+#[test]
+#[ignore = "needs VG360_CALIB_DATA with a moved camera (python tools/calib_synthetic.py DIR --move CAM-02:1.5,-0.8,0.3,0.05,-0.03,0)"]
+fn refit_recovers_a_moved_camera() {
+    use vg360_calib::refit::{refit_site, RefitOpts};
+    let dir = std::path::PathBuf::from(std::env::var("VG360_CALIB_DATA").expect("VG360_CALIB_DATA is not set"));
+    let ga: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("ga_deck.json")).unwrap()).unwrap();
+    let truth: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("truth.json")).unwrap()).unwrap();
+    let mv = &truth["moved"];
+    if mv.is_null() || !std::path::Path::new(mv["frames_dir"].as_str().unwrap_or("")).is_dir() {
+        eprintln!("skipped: VG360_CALIB_DATA has no moved camera (generate with --move)");
+        return;
+    }
+    let mid = mv["camera"].as_str().unwrap().to_string();
+    let mut frames = BTreeMap::new();
+    for cid in truth["cameras"].as_object().unwrap().keys() {
+        frames.insert(cid.clone(), vg360_calib::site::load_camera_folder(&dir.join(cid)).unwrap().unwrap());
+    }
+    let out = vg360_calib::site::calibrate_site(&ga, &frames, &vg360_calib::site::Options::default()).expect("calibration");
+    let twin = vg360_calib::site::twin_cameras(&out);
+    let size = out.cameras[&mid].cam.size;
+    // truth world -> plan: rigid 2-D fit of the true camera centres onto the published ones
+    let ids: Vec<&String> = out.cameras.keys().collect();
+    let tw: Vec<V2> = ids.iter().map(|c| truth_cam(&truth["cameras"][c.as_str()], size).c.xy()).collect();
+    let pl: Vec<V2> = ids.iter().map(|c| out.cameras[*c].cam.c.xy()).collect();
+    let n = ids.len() as f64;
+    let (mt, mp) = (tw.iter().sum::<V2>() / n, pl.iter().sum::<V2>() / n);
+    let (mut s, mut d) = (0.0, 0.0);
+    for (a, b) in tw.iter().zip(&pl) {
+        let (a, b) = (a - mt, b - mp);
+        s += a[0] * b[1] - a[1] * b[0];
+        d += a[0] * b[0] + a[1] * b[1];
+    }
+    let th = s.atan2(d);
+    let rot = |v: &V2| V2::new(th.cos() * v[0] - th.sin() * v[1], th.sin() * v[0] + th.cos() * v[1]);
+    let to_plan = |p: &V3| {
+        let q = rot(&(p.xy() - mt)) + mp;
+        V3::new(q[0], q[1], p[2])
+    };
+    let deck_p90 = |est: &Cam, t: &Cam| {
+        let mut e = vec![];
+        for gx in 1..72 {
+            for gy in 1..48 {
+                let g = V3::new(gx as f64 * 0.5, gy as f64 * 0.5, 0.0);
+                let (uv, z) = t.project(&g);
+                let (w, h) = (t.size.0 as f64, t.size.1 as f64);
+                if !(z > 0.0 && uv[0] >= 0.0 && uv[0] < w && uv[1] >= 0.0 && uv[1] < h && (g - t.c).norm() <= t.f * 1.7 / 48.0) {
+                    continue;
+                }
+                if let Some(pb) = est.ground(&V2::new(uv[0], uv[1])) {
+                    e.push((pb.xy() - to_plan(&g).xy()).norm());
+                }
+            }
+        }
+        percentile(&mut e, 90.0)
+    };
+    let opts = RefitOpts::default();
+
+    // the bumped camera, against the old reference median
+    let moved_frames =
+        vg360_calib::site::load_camera_folder(&std::path::PathBuf::from(mv["frames_dir"].as_str().unwrap()).join(&mid))
+            .unwrap()
+            .expect("moved frames");
+    let r = refit_site(&twin, &ga, &mid, &moved_frames, Some(&out.cameras[&mid].median_raw), &opts).expect("refit moved");
+    let (old, new) = (&out.cameras[&mid].cam, &r.cam.cam);
+    let (t_old, t_new) = (truth_cam(&truth["cameras"][&mid], size), truth_cam(mv, size));
+    let rot_est = new.r * old.r.transpose();
+    let rot_true = t_new.r * t_old.r.transpose();
+    let rot_err = rot_deg(&(rot_est * rot_true.transpose()));
+    let dc_est = new.c - old.c;
+    let dc_true = {
+        let d = rot(&(t_new.c.xy() - t_old.c.xy()));
+        V3::new(d[0], d[1], t_new.c[2] - t_old.c[2])
+    };
+    let p90 = deck_p90(new, &t_new);
+    eprintln!(
+        "[{mid}] moved: motion_from {}, rotation {:.3} deg (true {:.3}, error {:.3}), |dC| {:.3} m (true {:.3}), dC error {:.3} m, f {:+.2} % (delta.focal_pct {:+.2}), deck p90 {:.1} cm, reasons {:?}",
+        r.cam.motion_from, r.cam.delta.rotation_deg, rot_deg(&rot_true), rot_err, dc_est.norm(), dc_true.norm(),
+        (dc_est - dc_true).norm(), 100.0 * (new.f / t_new.f - 1.0), r.cam.delta.focal_pct, p90 * 100.0, r.cam.reasons
+    );
+    assert_eq!(r.cam.motion_from, "reference");
+    assert!(r.cam.reasons.is_empty(), "review reasons: {:?}", r.cam.reasons);
+    assert!(rot_err <= 0.1, "rotation error {rot_err:.3} deg");
+    assert!((dc_est.norm() - dc_true.norm()).abs() <= 0.03, "|dC| {:.3} vs true {:.3}", dc_est.norm(), dc_true.norm());
+    assert!((dc_est - dc_true).norm() <= 0.03, "dC {dc_est:?} vs true {dc_true:?}");
+    assert!(p90 < 0.25, "moved camera deck error p90 {p90:.3} m");
+
+    // a camera that did not move, from its own base frames
+    for cid in frames.keys().filter(|c| **c != mid) {
+        let r = refit_site(&twin, &ga, cid, &frames[cid], Some(&out.cameras[cid].median_raw), &opts).expect("refit unmoved");
+        eprintln!(
+            "[{cid}] unmoved: position {:.4} m, rotation {:.4} deg, focal {:+.3} %",
+            r.cam.delta.position_m, r.cam.delta.rotation_deg, r.cam.delta.focal_pct
+        );
+        assert!(r.cam.delta.position_m <= 0.01, "{cid}: moved {:.4} m", r.cam.delta.position_m);
+        assert!(r.cam.delta.rotation_deg <= 0.06, "{cid}: rotated {:.4} deg", r.cam.delta.rotation_deg);
+    }
+}

@@ -17,6 +17,14 @@ the Rust test feeds to its own initialisation + adjustment.
 
 --k1 K bends the rendered frames with barrel distortion x_d = x_u (1 + K r^2), r the undistorted radius
 normalised by each camera's TRUE f about the image centre (OpenCV's k1), and records K in truth.json.
+
+--move CAM:dyaw,dpitch,droll,dx,dy,dz (degrees, metres) also renders that camera again after it was bumped,
+with the same render_frame call, seeds, texture and tags as the base frames, to OUT_moved/<CAM>/frame_NN.png
+(a sibling directory, so OUT keeps only camera folders) and records `moved` in truth.json: {camera, f, R, C,
+delta, frames_dir}. Convention: the rotation is applied camera-side, R_moved = Rd @ R with R the world ->
+camera matrix (camera axes x right, y down, z forward) and Rd = Rz(droll) @ Rx(dpitch) @ Ry(dyaw), i.e.
+dyaw pans about the camera's down axis, dpitch tilts about its right axis, droll turns about the optical
+axis; the position moves in world axes, C_moved = C + [dx, dy, dz]. Works together with --k1.
 """
 import json, os, sys, types
 import numpy as np
@@ -26,6 +34,12 @@ SRC = open(os.path.join(ROOT, "notebooks", "vg360_rig_calibration.py")).read()
 K1 = 0.0
 if "--k1" in sys.argv:
     i = sys.argv.index("--k1"); K1 = float(sys.argv[i + 1]); del sys.argv[i:i + 2]
+MOVE = None
+if "--move" in sys.argv:
+    i = sys.argv.index("--move"); spec = sys.argv[i + 1]; del sys.argv[i:i + 2]
+    _cam, _vals = spec.split(":")
+    MOVE = (_cam, [float(v) for v in _vals.split(",")])
+    assert len(MOVE[1]) == 6, "--move CAM:dyaw,dpitch,droll,dx,dy,dz"
 args = [a for a in sys.argv[1:] if not a.startswith("--")]
 OUT = os.path.abspath(args[0] if args else "calib_synthetic")
 os.makedirs(OUT, exist_ok=True)
@@ -71,7 +85,27 @@ J = ns["to_jsonable"]
 json.dump(J(ga), open(os.path.join(OUT, "ga_deck.json"), "w"), indent=1)
 cams = {cid: dict(f=float(c["f"]), R=np.asarray(c["R"]).tolist(), C=np.asarray(c["C"]).tolist()) for cid, c in truth["cams"].items()}
 tags = [dict(id=int(t["id"]), size=float(t["size"]), mount=t["mount"], c=np.asarray(t["c"]).tolist(), yaw=float(t["yaw"])) for t in truth["tags"]]
-json.dump(dict(cameras=cams, tags=tags, k1=K1), open(os.path.join(OUT, "truth.json"), "w"), indent=1)
+tj = dict(cameras=cams, tags=tags, k1=K1)
+if MOVE:
+    mid, (dyaw, dpitch, droll, dx, dy, dz) = MOVE
+    c = truth["cams"][mid]
+    a, b, g = np.radians([dyaw, dpitch, droll])
+    Ry = np.array([[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]])
+    Rx = np.array([[1, 0, 0], [0, np.cos(b), -np.sin(b)], [0, np.sin(b), np.cos(b)]])
+    Rz = np.array([[np.cos(g), -np.sin(g), 0], [np.sin(g), np.cos(g), 0], [0, 0, 1]])
+    Rm = Rz @ Rx @ Ry @ np.asarray(c["R"])
+    Cm = np.asarray(c["C"], float) + np.array([dx, dy, dz])
+    K = ns["K_matrix"](c["f"], 1280, 720)
+    tex, tg = truth["tex"], truth["tags"]
+    mdir = OUT.rstrip("/\\") + "_moved"
+    d = os.path.join(mdir, mid); os.makedirs(d, exist_ok=True)
+    for i in range(ns["CFG"]["n_frames"]):
+        g_ = ns["render_frame"](truth["scene"], K, Rm, Cm, rng=np.random.default_rng(100 + i), people=10,
+                                gain=float(np.random.default_rng(i).uniform(0.85, 1.15)), tex=tex, tags=tg)
+        cv2.imwrite(os.path.join(d, f"frame_{i:02d}.png"), g_)
+    tj["moved"] = dict(camera=mid, f=float(c["f"]), R=Rm.tolist(), C=Cm.tolist(), delta=MOVE[1], frames_dir=mdir)
+    print(f"moved {mid} by {MOVE[1]} -> {mdir}")
+json.dump(tj, open(os.path.join(OUT, "truth.json"), "w"), indent=1)
 print(f"{len(frames)} cameras x {len(next(iter(frames.values())))} frames, {len(tags)} tags -> {OUT}")
 
 if "--ba" in sys.argv:
