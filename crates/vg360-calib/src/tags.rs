@@ -364,7 +364,7 @@ pub fn ippe_square(corners: &[V2; 4], size: f64, k: &M3) -> Vec<(M3, V3)> {
 }
 
 /// Of the two IPPE poses, the one whose world-up tag axis agrees with the camera's up (vanishing points).
-fn pnp_tag(corners: &[V2; 4], size: f64, k: &M3, up_c: Option<&V3>, mount: Mount) -> Option<(M3, V3)> {
+pub(crate) fn pnp_tag(corners: &[V2; 4], size: f64, k: &M3, up_c: Option<&V3>, mount: Mount) -> Option<(M3, V3)> {
     let sols = ippe_square(corners, size, k);
     let score = |r: &M3, t: &V3| match up_c {
         Some(u) => r.column(if mount == Mount::Flat { 2 } else { 1 }).dot(u),
@@ -421,7 +421,7 @@ pub fn corner_weight(q: &[V2; 4]) -> f64 {
     (side / 20.0).clamp(0.25, 1.0)
 }
 
-fn quad_area(q: &[V2; 4]) -> f64 {
+pub(crate) fn quad_area(q: &[V2; 4]) -> f64 {
     let mut a = 0.0;
     for i in 0..4 {
         let (p, n) = (q[i], q[(i + 1) % 4]);

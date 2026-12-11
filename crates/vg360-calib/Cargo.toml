@@ -12,6 +12,7 @@ nalgebra = { version = "0.33", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 kornia-apriltag = "0.2"
 kornia-image = "0.2"
+sha2 = "0.10"
 vg360-geom.workspace = true
 vg360-vision.workspace = true
 

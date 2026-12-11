@@ -130,6 +130,48 @@ fn m3json(m: &crate::geom::M3, d: i32) -> Value {
     json!((0..3).map(|i| (0..3).map(|j| round(m[(i, j)], d)).collect::<Vec<_>>()).collect::<Vec<_>>())
 }
 
+/// One `Camera` twin record (`calibrate_site` and the re-fit share it).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn camera_record(
+    cid: &str,
+    model: &Model,
+    cam: &Cam,
+    lens: &crate::lens::LensResult,
+    state: &str,
+    method: &str,
+    quality: Value,
+    coverage: Value,
+    lines: &[[f64; 4]],
+    vps: &[V3],
+) -> Value {
+    let k = cam.k();
+    let (yaw, pitch, roll) = ypr_from_r(&cam.r);
+    let h = ground_homography(&k, &cam.r, &cam.c);
+    let hi = h.try_inverse().unwrap_or(h);
+    let mut sl = lines.to_vec();
+    sl.sort_by(|a, b| crate::vp::seg_len(b).total_cmp(&crate::vp::seg_len(a)));
+    sl.truncate(400);
+    json!({
+        "object_type": "Camera", "id": cid, "site": model.site, "deck": model.deck,
+        "ptz_preset": model.mounts.get(cid).and_then(|m| m.preset.clone()),
+        "calibration": {
+            "state": state,
+            "method": method,
+            "image_size": [cam.size.0, cam.size.1],
+            "intrinsics": {"f_px": round(cam.f, 2), "cx": k[(0, 2)], "cy": k[(1, 2)], "distortion": lens.distortion_json()},
+            "extrinsics": {"position_m": [round(cam.c[0], 3), round(cam.c[1], 3), round(cam.c[2], 3)],
+                           "yaw_deg": round(yaw.to_degrees(), 3), "pitch_down_deg": round(pitch.to_degrees(), 3),
+                           "roll_deg": round(roll.to_degrees(), 3), "R_world_to_camera": m3json(&cam.r, 6)},
+            "homography_plan_to_image": m3json(&(h / h[(2, 2)]), 9),
+            "homography_image_to_plan": m3json(&(hi / hi[(2, 2)]), 9),
+            "quality": quality,
+        },
+        "coverage": coverage,
+        "guard_reference": {"lines": sl.iter().map(|s| s.map(|v| round(v, 1))).collect::<Vec<_>>(),
+                            "vps": vps.iter().map(|v| [round(v[0], 6), round(v[1], 6), round(v[2], 6)]).collect::<Vec<_>>()},
+    })
+}
+
 /// Run the whole site.
 pub fn calibrate_site(ga: &Value, frames: &BTreeMap<String, Frames>, o: &Options) -> Result<SiteOut, String> {
     let meta = tag_meta(ga)?;
@@ -207,11 +249,7 @@ pub fn calibrate_site(ga: &Value, frames: &BTreeMap<String, Frames>, o: &Options
     let mut out = BTreeMap::new();
     for (cid, cam) in &cams {
         let r = &res.cameras[cid];
-        let k = cam.k();
         let lens = r.lens.at_focal(cam.f, cam.size.0 as usize, cam.size.1 as usize);
-        let (yaw, pitch, roll) = ypr_from_r(&cam.r);
-        let h = ground_homography(&k, &cam.r, &cam.c);
-        let hi = h.try_inverse().unwrap_or(h);
         let mut q = quality[cid].clone();
         q["vp_focal_px"] = json!(round(r.vp.f, 1));
         q["vp_pitch_deg"] = json!(round(r.vp.pitch_deg, 2));
@@ -227,28 +265,18 @@ pub fn calibrate_site(ga: &Value, frames: &BTreeMap<String, Frames>, o: &Options
         }
         q["checkpoints"] = serde_json::to_value(&checkpoints).unwrap();
         q["review_reasons"] = json!(reasons);
-        let mut sl = r.lines.clone();
-        sl.sort_by(|a, b| crate::vp::seg_len(b).total_cmp(&crate::vp::seg_len(a)));
-        sl.truncate(400);
-        let record = json!({
-            "object_type": "Camera", "id": cid, "site": model.site, "deck": model.deck,
-            "ptz_preset": model.mounts.get(cid).and_then(|m| m.preset.clone()),
-            "calibration": {
-                "state": if reasons.is_empty() { "PROPOSED" } else { "NEEDS_REVIEW" },
-                "method": "LSD lines -> vanishing points -> AprilTag bundle adjustment (+ GA line alignment) [vg360-calib]",
-                "image_size": [cam.size.0, cam.size.1],
-                "intrinsics": {"f_px": round(cam.f, 2), "cx": k[(0, 2)], "cy": k[(1, 2)], "distortion": lens.distortion_json()},
-                "extrinsics": {"position_m": [round(cam.c[0], 3), round(cam.c[1], 3), round(cam.c[2], 3)],
-                               "yaw_deg": round(yaw.to_degrees(), 3), "pitch_down_deg": round(pitch.to_degrees(), 3),
-                               "roll_deg": round(roll.to_degrees(), 3), "R_world_to_camera": m3json(&cam.r, 6)},
-                "homography_plan_to_image": m3json(&(h / h[(2, 2)]), 9),
-                "homography_image_to_plan": m3json(&(hi / hi[(2, 2)]), 9),
-                "quality": q,
-            },
-            "coverage": sum.per_camera.get(cid).cloned().unwrap_or(Value::Null),
-            "guard_reference": {"lines": sl.iter().map(|s| s.map(|v| round(v, 1))).collect::<Vec<_>>(),
-                                "vps": r.vp.vps.iter().map(|v| [round(v[0], 6), round(v[1], 6), round(v[2], 6)]).collect::<Vec<_>>()},
-        });
+        let record = camera_record(
+            cid,
+            &model,
+            cam,
+            &lens,
+            if reasons.is_empty() { "PROPOSED" } else { "NEEDS_REVIEW" },
+            "LSD lines -> vanishing points -> AprilTag bundle adjustment (+ GA line alignment) [vg360-calib]",
+            q,
+            sum.per_camera.get(cid).cloned().unwrap_or(Value::Null),
+            &r.lines,
+            &r.vp.vps,
+        );
         out.insert(
             cid.clone(),
             CameraOut {
@@ -320,7 +348,7 @@ fn regate(
 }
 
 /// Without a GA drawing: the deck is taken as the box around the cameras' ground footprints.
-fn deck_box(cams: &BTreeMap<String, Cam>) -> Result<Value, String> {
+pub(crate) fn deck_box(cams: &BTreeMap<String, Cam>) -> Result<Value, String> {
     let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for c in cams.values() {
         for (u, v) in [(0.5, 0.95), (0.05, 0.95), (0.95, 0.95), (0.5, 0.6), (0.1, 0.6), (0.9, 0.6)] {
@@ -452,37 +480,43 @@ pub fn load_frames(dir: &std::path::Path) -> Result<BTreeMap<String, Frames>, St
         .collect();
     cams.sort();
     for c in cams {
-        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&c)
-            .map_err(|e| e.to_string())?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "bmp"))
-            })
-            .collect();
-        files.sort();
-        if files.is_empty() {
-            continue;
-        }
-        let mut frames = vec![];
-        let (mut w, mut h) = (0, 0);
-        for f in &files {
-            let g = image::open(f).map_err(|e| format!("{}: {e}", f.display()))?.to_luma8();
-            if frames.is_empty() {
-                (w, h) = (g.width() as usize, g.height() as usize);
-            } else if (g.width() as usize, g.height() as usize) != (w, h) {
-                return Err(format!("{}: size differs from the camera's other snapshots", f.display()));
-            }
-            frames.push(g.into_raw());
-        }
+        let Some(frames) = load_camera_folder(&c)? else { continue };
         let name = c.file_name().unwrap().to_string_lossy().to_string();
-        out.insert(name, Frames { w, h, frames });
+        out.insert(name, frames);
     }
     if out.is_empty() {
         return Err(format!("{}: no camera folders with snapshots", dir.display()));
     }
     Ok(out)
+}
+
+/// One camera's snapshot folder (`*.{png,jpg,jpeg,bmp}`, one size); `None` when it holds no images.
+pub fn load_camera_folder(c: &std::path::Path) -> Result<Option<Frames>, String> {
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(c)
+        .map_err(|e| e.to_string())?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "bmp"))
+        })
+        .collect();
+    files.sort();
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let mut frames = vec![];
+    let (mut w, mut h) = (0, 0);
+    for f in &files {
+        let g = image::open(f).map_err(|e| format!("{}: {e}", f.display()))?.to_luma8();
+        if frames.is_empty() {
+            (w, h) = (g.width() as usize, g.height() as usize);
+        } else if (g.width() as usize, g.height() as usize) != (w, h) {
+            return Err(format!("{}: size differs from the camera's other snapshots", f.display()));
+        }
+        frames.push(g.into_raw());
+    }
+    Ok(Some(Frames { w, h, frames }))
 }
 
 /// Write a calibration's outputs to `out`: `twin_cameras.json`, `report.json`, `reference_<cam>.png`

@@ -4284,6 +4284,7 @@ dependencies = [
  "nalgebra 0.33.3",
  "serde",
  "serde_json",
+ "sha2",
  "vg360-geom",
  "vg360-vision",
 ]

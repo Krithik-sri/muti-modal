@@ -20,10 +20,12 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "usage: vg360-calib calibrate --ga ga_deck.json --frames DIR --out OUT [--no-ga-refine] [--min-person-px 48] [--lens lens.json] [--no-lens-estimate]\n       vg360-calib lens --frames DIR [--out DIR] [--curve]   (plumb-line lens estimate per camera; writes undistorted_<cam>.png, raw_<cam>.png)\n       vg360-calib ga-vectorise --drawing GA.png --mounts MOUNTS.json --out GA_DECK.json [--check CHECK.png] [--no-deskew]   (GA sheet -> vg360.ga-deck/v1)";
+    let usage = "usage: vg360-calib calibrate --ga ga_deck.json --frames DIR --out OUT [--no-ga-refine] [--min-person-px 48] [--lens lens.json] [--no-lens-estimate]\n       vg360-calib refit --dir CURRENT --camera ID --frames DIR --ga ga.json --out OUT [--fix-focal]   (re-solve one moved camera against the permanent tags)
+       vg360-calib lens --frames DIR [--out DIR] [--curve]   (plumb-line lens estimate per camera; writes undistorted_<cam>.png, raw_<cam>.png)\n       vg360-calib ga-vectorise --drawing GA.png --mounts MOUNTS.json --out GA_DECK.json [--check CHECK.png] [--no-deskew]   (GA sheet -> vg360.ga-deck/v1)";
     let run = || -> Result<(), String> {
         match args.get(1).map(String::as_str) {
             Some("calibrate") => vg360_calib::site::cli(&args[2..]),
+            Some("refit") => vg360_calib::refit::cli(&args[2..]),
             Some("ga-vectorise") => vg360_calib::vectorise::cli(&args[2..]),
             Some("lens") => {
                 let frames = vg360_calib::site::load_frames(Path::new(&arg(&args, "--frames").ok_or(usage)?))?;

@@ -17,6 +17,7 @@ pub mod lens;
 pub mod lm;
 pub mod lsd;
 pub mod overlay;
+pub mod refit;
 pub mod site;
 pub mod tags;
 pub mod vectorise;
