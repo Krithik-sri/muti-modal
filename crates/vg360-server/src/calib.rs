@@ -114,6 +114,8 @@ pub struct Calibrations {
     pub twin_align: Mutex<Value>,
     /// when this process loaded the calibrations (unix s)
     started_up: f64,
+    /// re-fit trigger state per camera
+    triggers: Mutex<BTreeMap<String, TriggerState>>,
 }
 
 /// How a Rig Twin's plan relates to the calibration's (GA) plan frame, from the cameras that are both
@@ -170,6 +172,16 @@ pub struct RunSettings {
     pub auto_every_h: Option<f64>,
     /// no scheduled run in the first this many seconds after the server started
     pub auto_quiet_s: f64,
+    /// start a re-fit of a camera when the tamper monitor, the guard or a drift check says it moved
+    pub auto_refit: bool,
+    /// at least this many seconds between two triggered re-fits of a camera
+    pub refit_cooldown_s: f64,
+    /// the guard compensating continuously this long triggers a re-fit
+    pub refit_after_compensated_s: f64,
+    /// a drift check of the permanent tags every this many hours; 0: off
+    pub drift_check_every_h: f64,
+    /// a drift check whose median tag-corner offset exceeds this many pixels triggers a re-fit
+    pub drift_px: f64,
 }
 
 impl RunSettings {
@@ -189,6 +201,61 @@ pub fn run_due(last_start: Option<f64>, now: f64, started_up: f64, every_h: f64,
         None => true,
         Some(t) => now >= t + every_h * 3600.0,
     }
+}
+
+/// Whether a triggered re-fit may start now: automatic re-fits on, the camera calibrated, no run in
+/// progress, and the cooldown since the last triggered re-fit of this camera over.
+pub fn refit_due(auto: bool, calibrated: bool, run_active: bool, last_trigger: Option<f64>, now: f64, cooldown_s: f64) -> bool {
+    auto && calibrated && !run_active && last_trigger.is_none_or(|t| now >= t + cooldown_s)
+}
+
+/// Whether a drift check of the permanent tags is due: never in the quiet period after startup, the first
+/// one right after it, then every `every_h` hours (0: off).
+pub fn drift_due(last_check: Option<f64>, now: f64, started_up: f64, every_h: f64, quiet_s: f64) -> bool {
+    every_h > 0.0 && now >= started_up + quiet_s && last_check.is_none_or(|t| now >= t + every_h * 3600.0)
+}
+
+/// Track how long the guard has been compensating: `since` is when the current stretch began. Returns the
+/// stretch's length in seconds (None when the guard is not compensating).
+pub fn compensated_for(since: &mut Option<f64>, compensating: bool, now: f64) -> Option<f64> {
+    if !compensating {
+        *since = None;
+        return None;
+    }
+    Some(now - *since.get_or_insert(now))
+}
+
+/// "moved 4.1 cm, 0.62°, focal +0.1 %, deck p90 5.0 cm" from a re-fit outcome's `refit` data.
+pub fn refit_summary(refit: &Value) -> String {
+    let d = &refit["delta"];
+    let f = |k: &str| d[k].as_f64().unwrap_or(f64::NAN);
+    format!(
+        "moved {:.1} cm, {:.2}°, focal {:+.1} %, deck p90 {:.1} cm",
+        f("position_m") * 100.0,
+        f("rotation_deg"),
+        f("focal_pct"),
+        f("deck_shift_p90_m") * 100.0
+    )
+}
+
+/// What `Calibrations::trigger_refit` did.
+#[derive(Debug)]
+pub enum Trigger {
+    /// a re-fit run started (the run's JSON)
+    Started(Value),
+    /// nothing to do, or nothing new to report (cooldown, run active, auto off, already refused for this reason)
+    Skipped,
+    /// the re-fit could not start, for a reason not reported before
+    Refused(String),
+}
+
+/// Per camera bookkeeping of the re-fit triggers.
+#[derive(Debug, Default)]
+struct TriggerState {
+    last_refit: Option<f64>,
+    compensated_since: Option<f64>,
+    last_drift: Option<f64>,
+    last_refusal: Option<String>,
 }
 
 /// A calibration run started from the console.
@@ -284,6 +351,8 @@ struct LastRun {
     finished_at: Option<String>,
     result: OutcomeResult,
     reasons: Vec<String>,
+    /// the run was a re-fit
+    refit: bool,
 }
 
 /// The result files of a calibration (in `dir`, and at the root of a run's folder).
@@ -704,6 +773,7 @@ impl Calibrations {
             capture_thread: Mutex::new(()),
             twin_align: Mutex::new(Value::Null),
             started_up: crate::now(),
+            triggers: Mutex::new(BTreeMap::new()),
         };
         c.save();
         c.resume_run();
@@ -788,6 +858,11 @@ impl Calibrations {
         if !self.links.iter().any(|(n, _)| n == name) {
             return None;
         }
+        let active_refit = lk(&self.run).as_ref().is_some_and(|r| {
+            r.kind == RunKind::Refit
+                && (r.phase == "capturing" || r.phase == "calibrating")
+                && r.cameras.iter().any(|c| c == name)
+        });
         let active =
             lk(&self.run).as_ref().filter(|r| r.cameras.is_empty() || r.cameras.iter().any(|c| c == name)).and_then(|r| match r
                 .phase
@@ -809,9 +884,12 @@ impl Calibrations {
                 return None;
             }
             let kind = crate::health::classify(l.result == OutcomeResult::Failed, &l.reasons);
-            Some((kind, l.id, l.reasons))
+            Some((kind, l.id, l.reasons, l.refit))
         });
-        Some(crate::health::RunView { active, last_failed })
+        let failed_refit = last_failed.as_ref().is_some_and(|l| l.3);
+        let last_failed = last_failed.map(|(k, id, why, _)| (k, id, why));
+        let staged_refit = self.staged_refit(name).map(|(id, r)| (id, refit_summary(&r)));
+        Some(crate::health::RunView { active, last_failed, failed_refit, staged_refit, active_refit })
     }
 
     /// The site camera names under calibration management.
@@ -836,6 +914,7 @@ impl Calibrations {
                     finished_at: r.finished_at.clone().or_else(|| Some(r.started_at.clone())),
                     result: o.result,
                     reasons: o.reasons.clone(),
+                    refit: r.kind == RunKind::Refit,
                 });
             }
         }
@@ -1178,7 +1257,6 @@ impl Calibrations {
     /// Start a re-fit of one camera against the permanent tags (`manual`: an engineer asked, so the result is
     /// promoted at once; else a trigger started it and the result is only staged). The camera needs a
     /// current calibration (its record is the starting point).
-    #[allow(dead_code)] // used by the console and the drift trigger
     pub fn start_refit(&self, name: &str, who: &str, manual: bool, trigger: &str) -> Result<Value, String> {
         if self.runs.ga.is_none() {
             return Err("no GA drawing ([calibration] ga): calibrate offline with vg360-calib".into());
@@ -1276,6 +1354,71 @@ impl Calibrations {
             Some(h) => run_due(self.last_run_start(), now, self.started_up, h, self.runs.auto_quiet_s, self.run_active()),
             None => false,
         }
+    }
+
+    /// A trigger asks for a re-fit of `name` (tamper alarm, guard compensating, drift): started when
+    /// [`refit_due`] allows and no staged re-fit is waiting, as an automatic run (its result is staged).
+    /// A refusal is reported once per reason, so a persistent condition does not repeat it every frame.
+    pub fn trigger_refit(&self, name: &str, trigger: &str, now: f64) -> Trigger {
+        let calibrated = self.links.iter().any(|(n, _)| n == name) && self.cams().contains_key(name);
+        let last = lk(&self.triggers).get(name).and_then(|t| t.last_refit);
+        if !refit_due(self.runs.auto_refit, calibrated, self.run_active(), last, now, self.runs.refit_cooldown_s)
+            || self.staged_refit(name).is_some()
+        {
+            return Trigger::Skipped;
+        }
+        let r = self.start_refit(name, "auto-refit", false, trigger);
+        let mut g = lk(&self.triggers);
+        let t = g.entry(name.to_string()).or_default();
+        match r {
+            Ok(v) => {
+                t.last_refit = Some(now);
+                t.last_refusal = None;
+                Trigger::Started(v)
+            }
+            Err(e) if t.last_refusal.as_deref() == Some(e.as_str()) => Trigger::Skipped,
+            Err(e) => {
+                t.last_refusal = Some(e.clone());
+                Trigger::Refused(e)
+            }
+        }
+    }
+
+    /// The guard's mode for `name` on this frame: how long it has been compensating without a break (s).
+    pub fn note_guard(&self, name: &str, compensating: bool, now: f64) -> Option<f64> {
+        compensated_for(&mut lk(&self.triggers).entry(name.to_string()).or_default().compensated_since, compensating, now)
+    }
+
+    /// Whether a drift check of `name` is due now; when it is, the check counts as started.
+    pub fn claim_drift_check(&self, name: &str, now: f64) -> bool {
+        if !self.links.iter().any(|(n, _)| n == name) || !self.cams().contains_key(name) || self.run_active() {
+            return false;
+        }
+        let mut g = lk(&self.triggers);
+        let t = g.entry(name.to_string()).or_default();
+        let due = drift_due(t.last_drift, now, self.started_up, self.runs.drift_check_every_h, self.runs.auto_quiet_s);
+        if due {
+            t.last_drift = Some(now);
+        }
+        due
+    }
+
+    /// How far the permanent tags in this frame are from where the calibration puts them. Ok(None): fewer
+    /// than 2 known tags seen. Heavy (tag detection): call off the frame loop.
+    pub fn drift_check(
+        &self,
+        name: &str,
+        rgb: &vg360_engine::vg360_core::imageops::Rgb,
+    ) -> Result<Option<vg360_calib::refit::Drift>, String> {
+        let (cam, lens, size) = {
+            let g = self.cams();
+            let c = g.get(name).ok_or("not calibrated")?;
+            (c.cam.clone(), vg360_calib::refit::lens_from_record(&c.record)?, c.cam.size)
+        };
+        let tags = vg360_calib::refit::tags_from_report(&lk(&self.report)["tags"])?;
+        let meta = vg360_calib::site::tag_meta(&self.load_ga()?)?;
+        let g = to_gray(rgb, size).ok_or("frame does not match its size")?;
+        Ok(vg360_calib::refit::tag_drift(&cam, &lens, &tags, &meta, &g.d, g.w, g.h))
     }
 
     /// When the next scheduled run is due (unix s), for the console; None when the schedule is off.
@@ -1760,7 +1903,6 @@ impl Calibrations {
     /// The newest finished re-fit of `name` that is ready to be promoted: done, ok, not promoted, newer than
     /// the camera's confirmation, and staged against the calibration that is current now. (run id, its outcome's
     /// `refit` data)
-    #[allow(dead_code)] // used by health
     pub fn staged_refit(&self, name: &str) -> Option<(String, Value)> {
         let cur = file_sha(&self.dir.join("twin_cameras.json"));
         let confirmed_at = self.cams().get(name).and_then(|c| c.p.confirmed_at.clone());
@@ -3004,6 +3146,90 @@ mod tests {
         assert!(e.contains("changed since re-fit") && e.contains("re-fit again"), "{e}");
         // nothing was moved
         assert!(!c.dir.join("history").exists() || std::fs::read_dir(c.dir.join("history")).unwrap().count() == 0);
+    }
+
+    #[test]
+    fn refit_due_rules() {
+        assert!(refit_due(true, true, false, None, 100.0, 900.0));
+        assert!(!refit_due(false, true, false, None, 100.0, 900.0), "auto off");
+        assert!(!refit_due(true, false, false, None, 100.0, 900.0), "uncalibrated");
+        assert!(!refit_due(true, true, true, None, 100.0, 900.0), "run active");
+        assert!(!refit_due(true, true, false, Some(100.0), 999.0, 900.0), "cooldown");
+        assert!(refit_due(true, true, false, Some(100.0), 1000.0, 900.0));
+        assert!(refit_due(true, true, false, Some(100.0), 100.0, 0.0), "no cooldown");
+    }
+
+    #[test]
+    fn drift_due_rules() {
+        // quiet period, the first check, then every N hours; 0 is off
+        assert!(!drift_due(None, 100.0, 0.0, 6.0, 300.0));
+        assert!(drift_due(None, 300.0, 0.0, 6.0, 300.0));
+        assert!(!drift_due(Some(300.0), 300.0 + 6.0 * 3600.0 - 1.0, 0.0, 6.0, 300.0));
+        assert!(drift_due(Some(300.0), 300.0 + 6.0 * 3600.0, 0.0, 6.0, 300.0));
+        assert!(!drift_due(None, 1e9, 0.0, 0.0, 300.0));
+    }
+
+    #[test]
+    fn compensated_stretches_reset_on_a_mode_change() {
+        let mut since = None;
+        assert_eq!(compensated_for(&mut since, true, 10.0), Some(0.0));
+        assert_eq!(compensated_for(&mut since, true, 70.0), Some(60.0));
+        assert_eq!(compensated_for(&mut since, false, 80.0), None);
+        assert_eq!(compensated_for(&mut since, true, 90.0), Some(0.0));
+    }
+
+    #[test]
+    fn refit_summary_reads_the_delta() {
+        let r = json!({"delta": {"position_m": 0.041, "rotation_deg": 0.62, "focal_pct": 0.1, "deck_shift_p90_m": 0.05}});
+        assert_eq!(refit_summary(&r), "moved 4.1 cm, 0.62°, focal +0.1 %, deck p90 5.0 cm");
+    }
+
+    #[test]
+    fn a_trigger_starts_one_refit_then_waits_out_the_cooldown() {
+        let mut c = refit_setup("refit-trigger");
+        c.runs.auto_refit = true;
+        c.runs.refit_cooldown_s = 900.0;
+        // the camera in run_view: not staged, no active refit yet
+        let v = c.run_view("S1").unwrap();
+        assert!(!v.active_refit && v.staged_refit.is_none());
+        assert!(matches!(c.trigger_refit("S1", "tamper: SHIFTED", 1000.0), Trigger::Started(_)));
+        let v = c.run_view("S1").unwrap();
+        assert!(v.active_refit, "{v:?}");
+        assert!(!c.run_view("S2").unwrap().active_refit, "only the re-fitted camera");
+        // a run is active: nothing more, and no refusal noise
+        assert!(matches!(c.trigger_refit("S2", "x", 1001.0), Trigger::Skipped));
+        c.cancel_run();
+        // within the cooldown, then after it
+        assert!(matches!(c.trigger_refit("S1", "x", 1500.0), Trigger::Skipped));
+        assert!(matches!(c.trigger_refit("S1", "x", 1900.0), Trigger::Started(_)));
+        // unknown and uncalibrated cameras are never re-fitted
+        assert!(matches!(c.trigger_refit("NOPE", "x", 9e9), Trigger::Skipped));
+        // auto off
+        let mut c = refit_setup("refit-trigger-off");
+        c.runs.auto_refit = false;
+        assert!(matches!(c.trigger_refit("S1", "x", 1000.0), Trigger::Skipped));
+    }
+
+    #[test]
+    fn a_staged_refit_reaches_the_run_view_and_blocks_new_triggers() {
+        let mut c = refit_setup("refit-view");
+        c.runs.auto_refit = true;
+        stage_refit(&c, "20261211T000000Z", false);
+        let v = c.run_view("S1").unwrap();
+        let (id, summary) = v.staged_refit.unwrap();
+        assert_eq!(id, "20261211T000000Z");
+        assert!(summary.starts_with("moved "), "{summary}");
+        assert!(matches!(c.trigger_refit("S1", "x", 1e9), Trigger::Skipped), "already staged");
+        assert!(c.run_view("S2").unwrap().staged_refit.is_none());
+    }
+
+    #[test]
+    fn a_refused_trigger_is_reported_once() {
+        let (dir, state) = setup("refit-noga", record("CAM-01", 0.0, "PROPOSED"));
+        let runs = RunSettings { auto_refit: true, ..Default::default() };
+        let c = Calibrations::load(&dir, None, &links(), &state, 1.0, 0.1, runs).unwrap();
+        assert!(matches!(c.trigger_refit("S1", "x", 1.0), Trigger::Refused(e) if e.contains("no GA drawing")));
+        assert!(matches!(c.trigger_refit("S1", "x", 2.0), Trigger::Skipped));
     }
 
     #[test]

@@ -682,6 +682,19 @@ pub fn calibration(app: &App, who: &Identity) -> String {
                     esc(name)
                 );
             }
+            if cal.runs.ga.is_some() {
+                let tip = "re-fit this camera against the permanent tags: snapshots from its stream, then its calibration is proposed by you; another engineer confirms";
+                if cal.run_active() {
+                    x.push_str(r#" <button disabled title="a calibration run is in progress">Re-fit (run in progress)</button>"#);
+                } else {
+                    let _ = write!(
+                        x,
+                        r#" <form method="post" action="/api/calibration/{0}/refit" style="display:inline"><button title="{1}">Re-fit</button></form>"#,
+                        esc(name),
+                        tip
+                    );
+                }
+            }
             x
         } else {
             String::new()
@@ -734,6 +747,24 @@ pub fn calibration(app: &App, who: &Identity) -> String {
     shell(app, who, "/calibration", &b)
 }
 
+/// A re-fit outcome's delta and motion source: " 4.1 cm · 0.62° · f +0.1 % · deck p90 5.0 cm · motion from tags".
+fn refit_line(refit: &serde_json::Value) -> String {
+    let d = &refit["delta"];
+    let f = |k: &str| d[k].as_f64().unwrap_or(f64::NAN);
+    let mut s = format!(
+        " <small>{:.1} cm · {:.2}° · f {:+.1} % · deck p90 {:.1} cm",
+        f("position_m") * 100.0,
+        f("rotation_deg"),
+        f("focal_pct"),
+        f("deck_shift_p90_m") * 100.0
+    );
+    if let Some(m) = refit["motion_from"].as_str() {
+        let _ = write!(s, " · motion from {}", esc(m));
+    }
+    s.push_str("</small>");
+    s
+}
+
 /// The "Calibration runs" card: the newest runs with per-camera outcomes. `has_file(run id, file)` says
 /// whether a run's file exists (overlay links); `links` maps site cameras to calibration ids.
 pub fn runs_card(
@@ -768,17 +799,29 @@ pub fn runs_card(
                     format!(r#" <a href="/api/calibration/runs/{}/files/{}" target="_blank">overlay</a>"#, esc(&r.id), esc(&f))
                 })
                 .unwrap_or_default();
+            let refit = o.refit.as_ref().map(refit_line).unwrap_or_default();
             let _ = write!(
                 cams,
-                r#"<div>{} <span class="pill {tone}" title="{}">{word}</span>{src}{overlay}</div>"#,
+                r#"<div>{} <span class="pill {tone}" title="{}">{word}</span>{src}{overlay}{refit}</div>"#,
                 esc(name),
                 esc(&o.reasons.join("; "))
             );
+        }
+        if r.outcomes.is_empty() {
+            // a run in progress: the cameras it covers
+            for c in &r.cameras {
+                let _ = write!(cams, "<div>{}</div>", esc(c));
+            }
         }
         let kind = match r.kind {
             crate::calib::RunKind::Manual => "manual",
             crate::calib::RunKind::Scheduled => "scheduled",
             crate::calib::RunKind::Refit => "re-fit",
+        };
+        let why = match (&r.trigger, r.auto) {
+            (Some(t), true) => format!(" <small>(auto: {})</small>", esc(t)),
+            (Some(t), false) => format!(" <small>({})</small>", esc(t)),
+            _ => String::new(),
         };
         let mut act = String::new();
         if let Some(by) = &r.promoted_by {
@@ -796,7 +839,7 @@ pub fn runs_card(
         }
         let _ = write!(
             b,
-            "<tr><td><code>{}</code></td><td>{kind}</td><td>{}</td><td>{}</td><td>{cams}</td><td>{act}</td></tr>",
+            "<tr><td><code>{}</code></td><td>{kind}{why}</td><td>{}</td><td>{}</td><td>{cams}</td><td>{act}</td></tr>",
             esc(&r.id),
             esc(&r.phase),
             esc(&r.started_at)
@@ -871,6 +914,27 @@ mod tests {
         let view = runs_card(&runs, false, "Automatic runs: off", &links, &has);
         assert!(!view.contains("Propose this run") && view.contains("Automatic runs: off"));
         assert!(runs_card(&[], true, "x", &links, &has).contains("No runs yet"));
+    }
+
+    #[test]
+    fn runs_card_shows_a_refit_with_its_delta_and_trigger() {
+        use crate::calib::OutcomeResult::*;
+        let mut r = fixture_run("RF", "done", &[("c1", Ok, "")]);
+        r.kind = crate::calib::RunKind::Refit;
+        r.cameras = vec!["c1".into()];
+        r.trigger = Some("drift: median 3.1 px <x>".into());
+        r.auto = true;
+        r.outcomes.get_mut("c1").unwrap().refit = Some(serde_json::json!({
+            "delta": {"position_m": 0.041, "rotation_deg": 0.62, "focal_pct": 0.1, "deck_shift_p90_m": 0.05},
+            "rms_px": 0.4, "tags_used": [1, 2], "motion_from": "tags"
+        }));
+        let h = runs_card(&[r.clone()], true, "x", &[], &|_, _| false);
+        assert!(h.contains("re-fit") && h.contains("auto: drift: median 3.1 px &lt;x&gt;"), "{h}");
+        assert!(h.contains("4.1 cm · 0.62° · f +0.1 % · deck p90 5.0 cm · motion from tags"), "{h}");
+        assert!(h.contains("/api/calibration/runs/RF/propose"), "{h}");
+        r.auto = false;
+        r.trigger = Some("engineer".into());
+        assert!(runs_card(&[r], true, "x", &[], &|_, _| false).contains("<small>(engineer)</small>"));
     }
 
     #[test]

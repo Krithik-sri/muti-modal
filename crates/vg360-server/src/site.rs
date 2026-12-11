@@ -123,9 +123,37 @@ pub struct CalibrationSection {
     /// no scheduled run in the first this many seconds after the server started
     #[serde(default = "auto_quiet")]
     pub auto_quiet_s: f64,
+    /// start a re-fit of a camera (staged for an engineer) when the tamper monitor, the guard or a drift check
+    /// says it moved
+    #[serde(default = "yes")]
+    pub auto_refit: bool,
+    /// at least this many seconds between two triggered re-fits of a camera
+    #[serde(default = "refit_cooldown")]
+    pub refit_cooldown_s: f64,
+    /// the guard compensating this long without a break triggers a re-fit
+    #[serde(default = "refit_after_compensated")]
+    pub refit_after_compensated_s: f64,
+    /// drift check of the permanent tags every this many hours (first one after `auto_quiet_s`); 0: off
+    #[serde(default = "drift_every")]
+    pub drift_check_every_h: f64,
+    /// a drift check with a median tag-corner offset over this many pixels triggers a re-fit
+    #[serde(default = "drift_px")]
+    pub drift_px: f64,
 }
 fn auto_quiet() -> f64 {
     300.0
+}
+fn refit_cooldown() -> f64 {
+    900.0
+}
+fn refit_after_compensated() -> f64 {
+    300.0
+}
+fn drift_every() -> f64 {
+    6.0
+}
+fn drift_px() -> f64 {
+    2.0
 }
 impl CalibrationSection {
     fn check(&self) -> Result<(), String> {
@@ -142,6 +170,18 @@ impl CalibrationSection {
         }
         if !(self.auto_quiet_s.is_finite() && self.auto_quiet_s >= 0.0) {
             return Err("[calibration] auto_quiet_s must be 0 or more".into());
+        }
+        if !(self.refit_cooldown_s.is_finite() && self.refit_cooldown_s >= 0.0) {
+            return Err("[calibration] refit_cooldown_s must be 0 or more".into());
+        }
+        if !(self.refit_after_compensated_s.is_finite() && self.refit_after_compensated_s > 0.0) {
+            return Err("[calibration] refit_after_compensated_s must be more than 0".into());
+        }
+        if !self.drift_check_every_h.is_finite() || (self.drift_check_every_h != 0.0 && self.drift_check_every_h < 0.01) {
+            return Err("[calibration] drift_check_every_h must be 0 (off) or at least 0.01".into());
+        }
+        if !(self.drift_px.is_finite() && self.drift_px > 0.0) {
+            return Err("[calibration] drift_px must be more than 0".into());
         }
         Ok(())
     }
@@ -867,5 +907,28 @@ mod tests {
         assert!(section("auto_every_h = -1.0").is_err());
         assert!(section("auto_quiet_s = -1.0").is_err());
         assert!(section("auto_quiet_s = 0.0").is_ok());
+    }
+
+    #[test]
+    fn refit_trigger_config() {
+        let c: CalibrationSection = toml::from_str("dir = \"calib\"").unwrap();
+        assert!(c.auto_refit);
+        assert_eq!(
+            (c.refit_cooldown_s, c.refit_after_compensated_s, c.drift_check_every_h, c.drift_px),
+            (900.0, 300.0, 6.0, 2.0)
+        );
+        assert!(section(
+            "auto_refit = false
+refit_cooldown_s = 0.0
+drift_check_every_h = 0.0"
+        )
+        .is_ok());
+        assert!(section("refit_cooldown_s = -1.0").is_err());
+        assert!(section("refit_after_compensated_s = 0.0").is_err());
+        assert!(section("refit_after_compensated_s = 60.0").is_ok());
+        assert!(section("drift_check_every_h = 0.001").is_err());
+        assert!(section("drift_check_every_h = -1.0").is_err());
+        assert!(section("drift_px = 0.0").is_err());
+        assert!(section("drift_px = 1.5").is_ok());
     }
 }

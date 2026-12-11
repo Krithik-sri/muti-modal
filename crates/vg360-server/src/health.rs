@@ -48,6 +48,7 @@ pub enum Reason {
     TooFewTags,
     GateFailed,
     CaptureFailed,
+    RefitReady,
 }
 
 impl Reason {
@@ -64,6 +65,7 @@ impl Reason {
             Reason::TooFewTags => "TOO_FEW_TAGS",
             Reason::GateFailed => "GATE_FAILED",
             Reason::CaptureFailed => "CAPTURE_FAILED",
+            Reason::RefitReady => "REFIT_READY",
         }
     }
 }
@@ -130,13 +132,19 @@ pub fn classify(_result_failed: bool, reasons: &[String]) -> RunFailKind {
 }
 
 /// The calibration runs as they matter to one camera.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunView {
     /// a run is capturing / calibrating: e.g. "capturing 3/9" or "calibrating"
     pub active: Option<String>,
     /// the newest finished run failed or needs review for this camera, and no later ok run or
     /// engineer confirmation has cleared it: (kind, run id, reasons)
     pub last_failed: Option<(RunFailKind, String, Vec<String>)>,
+    /// that failed run was a re-fit of this camera
+    pub failed_refit: bool,
+    /// a finished re-fit is staged for this camera and could be promoted: (run id, summary of its delta)
+    pub staged_refit: Option<(String, String)>,
+    /// the run in progress is a re-fit of this camera
+    pub active_refit: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -205,6 +213,28 @@ pub fn derive(i: &Inputs) -> Status {
     });
     if moved || paused_moved {
         let d = if moved { "calibration INVALID: the camera moved" } else { "camera moved beyond automatic correction" };
+        let run = i.run.as_ref();
+        if let Some(a) = run.filter(|r| r.active_refit).and_then(|r| r.active.as_deref()) {
+            return correcting(&format!("camera moved: re-fitting against the permanent tags ({a})"));
+        }
+        if let Some((id, summary)) = run.and_then(|r| r.staged_refit.as_ref()) {
+            return assist(
+                Reason::MovedTooFar,
+                &format!("{d}; re-fit run {id} ready: {summary}"),
+                &format!("check run {id}'s overlay on the Calibration page, then propose it; a second engineer confirms"),
+            );
+        }
+        if let Some((_, id, reasons)) = run.filter(|r| r.failed_refit).and_then(|r| r.last_failed.as_ref()) {
+            let mut why = reasons.join("; ");
+            if why.chars().count() > 300 {
+                why = why.chars().take(300).collect::<String>() + "...";
+            }
+            return assist(
+                Reason::MovedTooFar,
+                &format!("{d}; re-fit run {id} failed: {why}"),
+                "make sure the permanent tags are visible, then Re-fit, or re-run Calibrate now",
+            );
+        }
         return assist(Reason::MovedTooFar, d, "re-run vg360-calib, then propose and confirm the new calibration");
     }
     if c.is_some_and(|c| c.needs_review) {
@@ -261,6 +291,13 @@ pub fn derive(i: &Inputs) -> Status {
                 "check the calibration report (quality gate), fix the cause, then run Calibrate now",
             ),
         };
+    }
+    if let Some((id, summary)) = i.run.as_ref().and_then(|r| r.staged_refit.as_ref()) {
+        return assist(
+            Reason::RefitReady,
+            &format!("re-fit run {id} ready: {summary}"),
+            &format!("check run {id}'s overlay on the Calibration page, then propose it; a second engineer confirms"),
+        );
     }
     if let Some(a) = i.run.as_ref().and_then(|r| r.active.as_deref()) {
         return correcting(&format!("calibration run: {a}"));
@@ -422,7 +459,7 @@ mod tests {
     }
 
     fn failed(kind: RunFailKind) -> Option<RunView> {
-        Some(RunView { active: None, last_failed: Some((kind, "20260101T000000Z".into(), vec!["why".into()])) })
+        Some(RunView { last_failed: Some((kind, "20260101T000000Z".into(), vec!["why".into()])), ..Default::default() })
     }
 
     #[test]
@@ -457,14 +494,75 @@ mod tests {
         check("run beats compensated", i, na, Some(Reason::GateFailed));
         // an active run: auto-correcting, with its progress
         let mut i = base();
-        i.run = Some(RunView { active: Some("capturing 3/9".into()), last_failed: None });
+        i.run = Some(RunView { active: Some("capturing 3/9".into()), ..Default::default() });
         let s = derive(&i);
         assert_eq!(s.detail, "calibration run: capturing 3/9");
         check("active run", i, Health::AutoCorrecting, None);
         // a long reason list is cut
         let mut i = base();
-        i.run = Some(RunView { active: None, last_failed: Some((RunFailKind::Gate, "r".into(), vec!["x".repeat(500)])) });
+        i.run = Some(RunView { last_failed: Some((RunFailKind::Gate, "r".into(), vec!["x".repeat(500)])), ..Default::default() });
         assert!(derive(&i).detail.chars().count() < 340);
+    }
+
+    const SUMMARY: &str = "moved 4.1 cm, 0.62 deg, focal +0.1 %, deck p90 5.0 cm";
+    fn refit_view(active: Option<&str>, staged: bool, failed: bool) -> Option<RunView> {
+        Some(RunView {
+            active: active.map(String::from),
+            active_refit: active.is_some(),
+            staged_refit: staged.then(|| ("R1".to_string(), SUMMARY.to_string())),
+            last_failed: failed.then(|| (RunFailKind::Tags, "R0".to_string(), vec!["no tags".to_string()])),
+            failed_refit: failed,
+        })
+    }
+
+    #[test]
+    fn refit_rules() {
+        let na = Health::NeedsAssistance;
+        let moved = |i: &mut Inputs| i.cal.as_mut().unwrap().state = CalState::Invalid;
+        // moved + active re-fit: auto-correcting
+        let mut i = base();
+        moved(&mut i);
+        i.run = refit_view(Some("capturing 3/9"), false, false);
+        let s = derive(&i);
+        assert_eq!(s.detail, "camera moved: re-fitting against the permanent tags (capturing 3/9)");
+        check("moved, active refit", i, Health::AutoCorrecting, None);
+        // moved + staged: MOVED_TOO_FAR naming the run
+        let mut i = base();
+        moved(&mut i);
+        i.run = refit_view(None, true, false);
+        let s = derive(&i);
+        assert!(s.detail.contains("re-fit run R1 ready: moved 4.1 cm") && s.next_step.contains("run R1's overlay"), "{s:?}");
+        check("moved, staged", i, na, Some(Reason::MovedTooFar));
+        // moved + failed re-fit
+        let mut i = base();
+        moved(&mut i);
+        i.run = refit_view(None, false, true);
+        let s = derive(&i);
+        assert!(s.detail.contains("re-fit run R0 failed: no tags") && s.next_step.contains("Re-fit"), "{s:?}");
+        check("moved, failed refit", i, na, Some(Reason::MovedTooFar));
+        // moved, a failed non-refit run: unchanged text
+        let mut i = base();
+        moved(&mut i);
+        i.run = failed(RunFailKind::Tags);
+        assert!(derive(&i).next_step.contains("re-run vg360-calib"));
+        // not moved + staged: REFIT_READY
+        let mut i = base();
+        i.run = refit_view(None, true, false);
+        let s = derive(&i);
+        assert!(s.detail.starts_with("re-fit run R1 ready"));
+        check("staged only", i, na, Some(Reason::RefitReady));
+        assert_eq!(Reason::RefitReady.label(), "REFIT_READY");
+        // order: stream beats everything; a failed run and not-confirmed beat it; it beats compensated
+        let mut i = base();
+        moved(&mut i);
+        (i.stream_error, i.run) = (Some("down".into()), refit_view(None, true, false));
+        check("stream beats refit", i, na, Some(Reason::StreamDown));
+        let mut i = base();
+        i.run = refit_view(None, true, true);
+        check("failed run beats refit ready", i, na, Some(Reason::TooFewTags));
+        let mut i = base();
+        (i.guard, i.run) = (Some(gv("Ok", "Compensated")), refit_view(None, true, false));
+        check("refit ready beats compensated", i, na, Some(Reason::RefitReady));
     }
 
     #[test]

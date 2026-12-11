@@ -418,6 +418,9 @@ pub(crate) fn process(app: &App, rgb: &Rgb, camera: &str, t: f64, source: FrameS
     if let Some(cal) = app.calib.as_ref().filter(|_| feeds_tamper_monitor(app, camera, source)) {
         // the tamper monitor runs on server time, never the frame's `t`
         let seen = cal.observe(camera, rgb);
+        let tamper = seen
+            .as_ref()
+            .map(|(c, _)| (c["check"]["alarm"].as_bool().unwrap_or(false), c["check"]["alarm_class"].as_str().map(String::from)));
         if let Some(l) = seen.as_ref().and_then(|(chk, _)| chk.get("lens_changed")) {
             app.evidence.camera_event(camera, "lens-health-changed", json!({"t": now(), "lens": l}));
             eprintln!(
@@ -437,6 +440,7 @@ pub(crate) fn process(app: &App, rgb: &Rgb, camera: &str, t: f64, source: FrameS
                 chk["check"]["alarm_class"]
             );
         }
+        refit_triggers(app, cal, camera, rgb, tamper, &v["guard"]);
         // Calibrate now: snapshots from the cameras' own streams; calibrated off the frame loop
         cal.capture_frame(camera, rgb);
         if let Some(taken) = cal.take_captured() {
@@ -747,6 +751,9 @@ async fn calib_action(
         let r = match action.as_str() {
             "confirm" => cal_confirm(&app, &cam, &who.name),
             "propose" => cal_propose(&app, &cam, &who.name),
+            "refit" => {
+                return begin_refit(&app, &cam, &who.name).map(|_| ()).map_err(|e| (refit_error_status(&e), e));
+            }
             _ => return Err((StatusCode::NOT_FOUND, "unknown action".to_string())),
         };
         r.map_err(|e| (StatusCode::CONFLICT, e))
@@ -756,6 +763,18 @@ async fn calib_action(
         Ok(Ok(())) => axum::response::Redirect::to("/calibration").into_response(),
         Ok(Err((code, e))) => err(code, e),
         Err(j) => err(StatusCode::INTERNAL_SERVER_ERROR, j.to_string()),
+    }
+}
+
+/// The HTTP status of a refused re-fit: a run in progress is a conflict, an unknown or uncalibrated camera
+/// is not found, anything else (no GA drawing) is a bad request.
+fn refit_error_status(e: &str) -> StatusCode {
+    if e.contains("already in progress") {
+        StatusCode::CONFLICT
+    } else if e.contains("no calibration is linked") || e.contains("not calibrated") {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::BAD_REQUEST
     }
 }
 
@@ -826,7 +845,8 @@ pub(crate) fn run_taken(app: AppRef, taken: calib::Taken) {
             app.evidence.camera_event(
                 "site",
                 "calibration-run-failed",
-                json!({"id": run.as_ref().map(|r| &r.id), "error": e, "outcomes": run.as_ref().map(|r| &r.outcomes)}),
+                json!({"id": run.as_ref().map(|r| &r.id), "kind": run.as_ref().map(|r| r.kind), "cameras": run.as_ref().map(|r| &r.cameras),
+                       "trigger": run.as_ref().map(|r| &r.trigger), "error": e, "outcomes": run.as_ref().map(|r| &r.outcomes)}),
             );
             refresh_run_health(&app);
         }
@@ -849,7 +869,7 @@ fn calibration_worker(app: AppRef, frames: std::collections::BTreeMap<String, vg
                 app.evidence.camera_event(
                     "site",
                     "calibration-run-finished",
-                    json!({"id": r.id, "kind": r.kind, "manifest_sha256": r.manifest_sha256, "outcomes": r.outcomes}),
+                    json!({"id": r.id, "kind": r.kind, "cameras": r.cameras, "trigger": r.trigger, "manifest_sha256": r.manifest_sha256, "outcomes": r.outcomes}),
                 );
                 if let Some(by) = &r.promoted_by {
                     app.evidence.camera_event("site", "calibration-run-promoted", json!({"id": r.id, "by": by, "kept": r.kept}));
@@ -865,10 +885,10 @@ fn calibration_worker(app: AppRef, frames: std::collections::BTreeMap<String, vg
                 app.evidence.camera_event(
                     "site",
                     "calibration-run-finished",
-                    json!({"id": r.id, "kind": r.kind, "manifest_sha256": r.manifest_sha256, "outcomes": r.outcomes}),
+                    json!({"id": r.id, "kind": r.kind, "cameras": r.cameras, "trigger": r.trigger, "manifest_sha256": r.manifest_sha256, "outcomes": r.outcomes}),
                 );
             }
-            app.evidence.camera_event("site", "calibration-run-failed", json!({"id": id, "error": e}));
+            app.evidence.camera_event("site", "calibration-run-failed", json!({"id": id, "kind": run.as_ref().map(|r| r.kind), "cameras": run.as_ref().map(|r| &r.cameras), "trigger": run.as_ref().map(|r| &r.trigger), "error": e}));
         }
     }
     cal.finish_run(&r);
@@ -895,13 +915,131 @@ fn announce_changed(app: &App, cal: &calib::Calibrations, changed: &[String], wh
 pub(crate) fn begin_run(app: &AppRef, who: &str, kind: calib::RunKind) -> Result<String, String> {
     let cal = app.calib.as_ref().ok_or("no [calibration] on this site")?;
     let v = cal.start_run(who, kind)?;
+    Ok(run_started(app, v))
+}
+
+/// A run was created: evidence, the capture thread of the run (site run mode only), health. Returns its id.
+fn run_started(app: &App, v: Value) -> String {
     let id = v["id"].as_str().unwrap_or_default().to_string();
     app.evidence.camera_event("site", "calibration-run-started", v);
-    // full-resolution stills from the cameras, on their own thread (site run mode only)
+    // full-resolution stills from the cameras, on their own thread
     #[cfg(feature = "cameras")]
-    site::start_capture(app);
+    if let Some(me) = app.me.upgrade() {
+        site::start_capture(&me);
+    }
     refresh_run_health(app);
-    Ok(id)
+    id
+}
+
+/// An engineer's re-fit of one camera against the permanent tags; returns the run's id.
+fn begin_refit(app: &App, cam: &str, who: &str) -> Result<String, String> {
+    let cal = app.calib.as_ref().ok_or("no [calibration] on this site")?;
+    let v = cal.start_refit(cam, who, true, "engineer")?;
+    Ok(run_started(app, v))
+}
+
+/// A trigger (tamper alarm, guard compensating too long, drift check) asks for a re-fit of `camera`:
+/// started when the cooldown and the other rules allow ([`calib::Calibrations::trigger_refit`]), with
+/// evidence only when a re-fit starts or the refusal is a new one.
+fn refit_trigger(app: &App, camera: &str, trigger: &str, detail: Value) {
+    let Some(cal) = app.calib.as_ref() else { return };
+    match cal.trigger_refit(camera, trigger, now()) {
+        calib::Trigger::Skipped => {}
+        calib::Trigger::Started(v) => {
+            let run = v["id"].clone();
+            app.evidence.camera_event(
+                camera,
+                "calibration-refit-triggered",
+                json!({"camera": camera, "trigger": trigger, "detail": detail, "started": true, "run": run}),
+            );
+            eprintln!("calibration {camera}: re-fit started ({trigger})");
+            run_started(app, v);
+        }
+        calib::Trigger::Refused(e) => {
+            app.evidence.camera_event(
+                camera,
+                "calibration-refit-triggered",
+                json!({"camera": camera, "trigger": trigger, "detail": detail, "started": false, "error": e}),
+            );
+            eprintln!("calibration {camera}: re-fit not started ({trigger}): {e}");
+        }
+    }
+}
+
+/// The re-fit triggers of one frame of a calibrated camera: a tamper alarm of a shift, the guard
+/// compensating for too long, and the periodic drift check of the permanent tags (off the frame loop).
+fn refit_triggers(
+    app: &App,
+    cal: &calib::Calibrations,
+    camera: &str,
+    rgb: &Rgb,
+    tamper: Option<(bool, Option<String>)>,
+    guard: &Value,
+) {
+    if !cal.runs.auto_refit {
+        return;
+    }
+    if let Some((true, Some(class))) = tamper.filter(|(_, c)| matches!(c.as_deref(), Some("SHIFTED" | "SHIFTED_MINOR"))) {
+        refit_trigger(app, camera, &format!("tamper: {class}"), json!({"alarm_class": class}));
+    }
+    let t = now();
+    if let Some(mode) = guard["mode"].as_str() {
+        if let Some(secs) = cal.note_guard(camera, mode == health::MODE_COMPENSATED, t) {
+            if secs > cal.runs.refit_after_compensated_s {
+                refit_trigger(
+                    app,
+                    camera,
+                    &format!("guard: compensated for {secs:.0} s"),
+                    json!({"compensated_s": secs, "status": guard["status"]}),
+                );
+            }
+        }
+    }
+    if cal.claim_drift_check(camera, t) {
+        if let Some(me) = app.me.upgrade() {
+            let (camera, rgb) = (camera.to_string(), rgb.clone());
+            std::thread::spawn(move || drift_check(&me, &camera, &rgb));
+        }
+    }
+}
+
+/// One drift check of the permanent tags in `rgb`: evidence, and a re-fit trigger when they moved.
+fn drift_check(app: &App, camera: &str, rgb: &Rgb) {
+    let Some(cal) = app.calib.as_ref() else { return };
+    let r = catch_panic(|| cal.drift_check(camera, rgb));
+    let drift = match r {
+        Ok(Ok(d)) => d.filter(|d| d.n_tags >= 2),
+        Ok(Err(e)) | Err(e) => {
+            eprintln!("calibration {camera}: drift check: {e}");
+            app.evidence.camera_event(
+                camera,
+                "calibration-drift-check",
+                json!({"camera": camera, "inconclusive": true, "error": e}),
+            );
+            return;
+        }
+    };
+    let Some(d) = drift else {
+        app.evidence.camera_event(
+            camera,
+            "calibration-drift-check",
+            json!({"camera": camera, "n_tags": null, "median_px": null, "max_px": null, "inconclusive": true}),
+        );
+        return;
+    };
+    app.evidence.camera_event(
+        camera,
+        "calibration-drift-check",
+        json!({"camera": camera, "n_tags": d.n_tags, "median_px": d.median_px, "max_px": d.max_px, "inconclusive": false}),
+    );
+    if d.median_px > cal.runs.drift_px {
+        refit_trigger(
+            app,
+            camera,
+            &format!("drift: median {:.1} px", d.median_px),
+            json!({"n_tags": d.n_tags, "median_px": d.median_px, "max_px": d.max_px}),
+        );
+    }
 }
 
 /// Promote a staged run's results (blocking): evidence, and the changed cameras to the engine.
@@ -1303,6 +1441,11 @@ fn main() {
                                 twin_tol_m: c.twin_tol_m,
                                 auto_every_h: c.auto_every_h,
                                 auto_quiet_s: c.auto_quiet_s,
+                                auto_refit: c.auto_refit,
+                                refit_cooldown_s: c.refit_cooldown_s,
+                                refit_after_compensated_s: c.refit_after_compensated_s,
+                                drift_check_every_h: c.drift_check_every_h,
+                                drift_px: c.drift_px,
                             },
                         )?;
                         for (name, _) in &links {
@@ -1420,11 +1563,20 @@ mod tests {
                 po("/api/calibration/runs/X/propose"),
                 po("/api/calibration/run/start"),
                 po("/api/calibration/CAM-1/confirm"),
+                po("/api/calibration/CAM/refit"),
             ]
         })
         .await
         .unwrap();
-        assert_eq!(got, ["runs", "run", "run-file", "run-file", "run-propose", "run-action", "cam-action"]);
+        assert_eq!(got, ["runs", "run", "run-file", "run-file", "run-propose", "run-action", "cam-action", "cam-action"]);
+    }
+
+    #[test]
+    fn refit_errors_have_the_right_status() {
+        assert_eq!(refit_error_status("a calibration run is already in progress"), StatusCode::CONFLICT);
+        assert_eq!(refit_error_status("S9: not calibrated: run Calibrate now first"), StatusCode::NOT_FOUND);
+        assert_eq!(refit_error_status("S9: no calibration is linked to this camera"), StatusCode::NOT_FOUND);
+        assert_eq!(refit_error_status("no GA drawing ([calibration] ga): calibrate offline"), StatusCode::BAD_REQUEST);
     }
 
     #[test]
@@ -1447,6 +1599,12 @@ mod tests {
         let e = health_events("C", Some(&blocked), &lost);
         assert_eq!(names(e.clone()), ["calibration-health-changed", "manual-assistance-required"]);
         assert_eq!(e[0].1["from_reason"], "BLOCKED");
+        // a staged re-fit asks for an engineer once
+        let ready = st(Health::NeedsAssistance, Some(Reason::RefitReady), "re-fit run R ready");
+        let e = health_events("C", Some(&ok), &ready);
+        assert_eq!(names(e.clone()), ["calibration-health-changed", "manual-assistance-required"]);
+        assert_eq!(e[1].1["reason"], "REFIT_READY");
+        assert!(health_events("C", Some(&ready), &ready).is_empty());
     }
 
     /// A panic while a lock is held (an engine bug on some frame) must not take every later request down.
