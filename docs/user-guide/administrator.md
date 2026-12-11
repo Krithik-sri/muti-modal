@@ -218,6 +218,21 @@ needs `ga_mounts`), `snapshots` (default 9, at least 3), `snapshot_every_s` (def
 more: no scheduled run in the first seconds after start). A value out of range stops the server at start. See
 [Automatic calibration runs](calibration.md#automatic-calibration-runs).
 
+Re-fits of one moved camera (see [Re-fit a moved camera](calibration.md#re-fit-a-moved-camera)) take these settings:
+
+- `auto_refit` (default `true`): the tamper monitor, the camera guard and the drift check may start a re-fit, staged
+  for an engineer. `false` turns all three off, drift checks included; the **Re-fit** button still works.
+- `refit_cooldown_s` (default `900`, 0 or more): seconds between two triggered re-fits of one camera.
+- `refit_after_compensated_s` (default `300`, more than 0): how long the camera guard may compensate without a break
+  before a re-fit starts.
+- `drift_check_every_h` (default `6.0`; `0` is off, otherwise at least `0.01`): hours between drift checks of the
+  permanent tags. The first check comes after `auto_quiet_s`.
+- `drift_px` (default `2.0`, more than 0): a drift check whose median tag-corner offset is over this many pixels
+  starts a re-fit.
+
+A value out of range stops the server at start. Offline, `vg360-calib refit --dir … --camera … --frames … --ga … --out …`
+re-fits one camera (usage in [Re-fit a moved camera](calibration.md#re-fit-a-moved-camera)).
+
 ## Camera guard
 
 Enabled by default. Each camera's first frames become its reference (`<state>/reference/<camera>.png`);
@@ -274,6 +289,11 @@ Calibration runs write these events too, for the site (camera `site`):
 - `calibration-run-cancelled`: who cancelled a capture.
 
 Each camera whose calibration a promotion changes also gets `calibration-proposed`.
+
+A re-fit writes `calibration-refit-triggered` on its camera: the trigger, the detail (for example the alarm class,
+or the guard's compensated seconds), and either the run it started or the error that refused it. A drift check
+writes `calibration-drift-check`: the number of tags seen, the median and largest offset in pixels, or
+`inconclusive` when fewer than 2 known tags were in view.
 
 ## The state folder
 

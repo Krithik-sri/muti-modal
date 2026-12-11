@@ -21,7 +21,7 @@ Every request needs a credential:
 | `/api/signals`, `/api/cameras/<camera>/reference` | POST | operator and above (session) |
 | `/api/twin` | GET / POST | viewer / engineer (session) |
 | `/api/calibration` | GET | viewer and above (session): per calibrated camera its lifecycle, whether the tamper monitor watches it, the last check, and the run's `ga_skipped` |
-| `/api/calibration/<camera>/propose`, `/api/calibration/<camera>/confirm` | POST | engineer (session) |
+| `/api/calibration/<camera>/propose`, `/api/calibration/<camera>/confirm`, `/api/calibration/<camera>/refit` | POST | engineer (session) |
 | `/api/calibration/runs`, `/api/calibration/runs/<id>` | GET | viewer and above (session): the staged runs, newest first; one run with its manifest |
 | `/api/calibration/runs/<id>/files/<name>` | GET | viewer and above (session): a file of a run (png, json or svg) |
 | `/api/calibration/runs/<id>/propose`, `/api/calibration/run/start`, `/api/calibration/run/cancel` | POST | engineer (session) |
@@ -127,7 +127,7 @@ with no verdict yet is absent.
 
 - `health`: `OK`, `AUTO_CORRECTING` or `NEEDS_ASSISTANCE`.
 - `reason`: one of `STREAM_DOWN`, `BLOCKED`, `VIEW_LOST`, `MOVED_TOO_FAR`, `NEEDS_REVIEW`, `NOT_CONFIRMED`,
-  `NOT_WATCHED`, `DEGRADED`, or null. Its meanings are in the [Calibration health](calibration.md#calibration-health) table.
+  `NOT_WATCHED`, `DEGRADED`, `TOO_FEW_TAGS`, `GATE_FAILED`, `CAPTURE_FAILED`, `REFIT_READY`, or null. Its meanings are in the [Calibration health](calibration.md#calibration-health) table.
 - `detail` and `next_step`: plain-words text for the console; empty for `OK`.
 
 `GET /v1/cameras` (API key, or viewer and above) lists each camera's `status` and its `calibration_health` with the
@@ -143,8 +143,54 @@ A run is the staged result of **Calibrate now** or of the schedule (see [Automat
 - `POST /api/calibration/runs/<id>/propose` promotes a finished run: its results become the current ones, PROPOSED by the caller. It redirects to `/calibration` on success. It answers `409` with the reason when the run is unknown, its files changed on disk, or no camera calibrated ok.
 - `POST /api/calibration/run/start` starts **Calibrate now**, and `POST /api/calibration/run/cancel` cancels the capture in progress. Both answer `409` with the reason when refused (for example a run already in progress, or no `ga`).
 
-A run's `phase` is `capturing`, `calibrating`, `done`, `failed` or `cancelled`. `kind` is `manual` or `scheduled`. Each
-outcome's `result` is `ok`, `needs_review` or `failed`.
+A run's `phase` is `capturing`, `calibrating`, `done`, `failed` or `cancelled`. `kind` is `manual`, `scheduled` or
+`refit` (see [Re-fit a camera](#re-fit-a-camera)). Each outcome's `result` is `ok`, `needs_review` or `failed`.
+
+Every run also has `cameras` (the site cameras it covers: empty for a manual or scheduled run, which covers all of them,
+and one camera for a re-fit), `trigger` (what started it: `null` for a manual or scheduled run; for a re-fit `engineer`,
+`tamper: SHIFTED`, `guard: compensated for 312 s` or `drift: median 3.1 px`), `auto` (`true` when a trigger started it:
+such a run is staged and never promoted by itself) and `base_twin_sha256` (the SHA-256 of `twin_cameras.json` when a
+re-fit started; promotion is refused with `409` once that file has changed). A re-fit's outcome carries `refit`:
+
+```json
+"RIG7-CAM02": {
+  "result": "ok", "reasons": [], "record_sha256": "a41e…",
+  "refit": {
+    "delta": {"position_m": 0.041, "rotation_deg": 0.62, "focal_pct": 0.1, "deck_shift_p90_m": 0.05},
+    "rms_px": 0.4, "tags_used": [1, 2, 3], "motion_from": "reference"
+  }
+}
+```
+
+`delta` is the measured move: position in metres, rotation in degrees, focal length in percent, and the deck shift at
+the 90th percentile in metres. `motion_from` is `reference` when the move was measured against the reference image, or
+`tags` when the reference was not usable and the pose came from the tags alone.
+
+## Re-fit a camera
+
+`POST /api/calibration/<camera>/refit` re-fits one camera against the permanent AprilTags (see
+[Re-fit a moved camera](calibration.md#re-fit-a-moved-camera)). It needs the engineer role (session), and is the API
+form of the **Re-fit** button: the run is promoted at once and proposed by the caller, and another engineer confirms.
+It answers:
+
+- `303` (redirect to `/calibration`) when the re-fit started;
+- `409` when a calibration run is already in progress (capturing or calibrating);
+- `404` when the camera has no calibration link (`calibration = "<id>"` in `site.toml`) or is not calibrated yet
+  (run **Calibrate now** first);
+- `400` for any other refusal, such as no `[calibration] ga` on the site.
+
+A manual re-fit that needs review is adopted anyway, with its outcome `needs_review`, and its camera then shows NEEDS
+REVIEW. Triggered re-fits start by themselves (see [Re-fit a moved camera](calibration.md#re-fit-a-moved-camera)); they are
+staged, and an engineer proposes one with `POST /api/calibration/runs/<id>/propose`.
+
+The site writes these evidence events (camera in the `camera` field, see [Evidence and audit](administrator.md#evidence-and-audit)):
+
+- `calibration-refit-triggered`: a trigger asked for a re-fit. `{"camera", "trigger", "detail", "started": true, "run"}`
+  when it started, or `{"camera", "trigger", "detail", "started": false, "error"}` when it was refused (only a new refusal
+  is written, not every frame that repeats it);
+- `calibration-drift-check`: one drift check of the permanent tags. `{"camera", "n_tags", "median_px", "max_px",
+  "inconclusive": false}` when it measured them; `{"camera", "n_tags": null, "median_px": null, "max_px": null,
+  "inconclusive": true}` when fewer than 2 known tags were in view; `{"camera", "inconclusive": true, "error"}` when the check failed.
 
 ```json
 {

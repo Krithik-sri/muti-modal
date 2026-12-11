@@ -22,6 +22,11 @@
 | A camera shows **Compensated** | a small knock; analytics continue | re-aim it when convenient |
 | A camera card stays empty | the stream is unreachable or stalled | check `GET /v1/cameras` health, the camera's address and credentials; sources reconnect with backoff |
 | Many smoke or fire alerts on steam or flare light | the model sees them as smoke or fire | report the incident ids; keep the rule in shadow (`[alerts] shadow`) until it is retrained and revalidated |
+| The re-fit run reads *re-fit: only N known tag(s) visible [...] (M detected)* | fewer than 2 of the permanent AprilTags are in this camera's view, or they are too small, dark or glared; the calibration is unchanged | make the tags visible to this camera (clean, lit, not hidden by equipment), then press **Re-fit** again. If the camera was moved on purpose and the tags cannot be seen, re-run **Calibrate now** |
+| The re-fit run reads *the calibration changed since re-fit … was staged: re-fit again* | the calibration changed after the re-fit started (another run was promoted, a camera was proposed again, or another camera was re-fitted), so the staged result is stale and is refused | press **Re-fit** on the camera again. The stale run is no longer offered and does not block new re-fits |
+| A camera shows **REFIT_READY** and stays that way | a re-fit is staged and waiting for an engineer; the camera is not faulty, and no triggered re-fit of it starts meanwhile | open the run's overlay on the **Calibration** page and propose it if it looks right (another engineer confirms). If it is not wanted, leave it: it drops out when the calibration changes |
+| A re-fit is NEEDS REVIEW with *tag corner RMS …* or *checkpoint tag … off by …* | the tags are poorly seen, or a tag has been moved since the calibration (the re-fit holds the tags where the calibration put them); the result is not proposed | check the tags on the deck and their light, then re-fit again. If a tag was moved, re-run **Calibrate now** with the tags as they are |
+| The calibration-drift-check event reads `inconclusive: true` | fewer than 2 permanent tags were in view in that frame, or the check failed (its `error` says why); it triggers no re-fit | normal when the tags are out of view. If it happens every time, check that the tags are visible to the camera |
 
 ## Windows: DLL search order
 

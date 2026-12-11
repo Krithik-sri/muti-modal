@@ -20,6 +20,7 @@ engineer must confirm it before it is trusted, and it becomes invalid when the c
 - [Zones and the plan frame](#zones-and-the-plan-frame)
 - [The calibration guard](#the-calibration-guard)
   - [Lens health](#lens-health)
+- [Re-fit a moved camera](#re-fit-a-moved-camera)
 - [Calibration health](#calibration-health)
 - [What is and is not ported](#what-is-and-is-not-ported)
 
@@ -345,6 +346,11 @@ snapshots = 9                          # frames per camera for Calibrate now (�
 snapshot_every_s = 2.0                 # seconds between them
 auto_every_h = 24.0                    # optional: scheduled runs every 24 h (absent or 0: off; needs ga)
 auto_quiet_s = 300.0                   # no scheduled run in the first 300 s after start
+auto_refit = true                      # re-fit a camera when a trigger fires (staged for an engineer)
+refit_cooldown_s = 900.0               # at least 15 min between triggered re-fits of one camera
+refit_after_compensated_s = 300.0      # a camera compensated for longer than this triggers a re-fit
+drift_check_every_h = 6.0              # drift check of the permanent tags (0: off)
+drift_px = 2.0                         # a drift median above this many px triggers a re-fit
 # ga = "ga.png"; ga_mounts = "mounts.json"   # or the GA sheet itself, vectorised at each run
 twin_tol_m = 1.0                       # Rig Twin vs calibration: largest mast mismatch for using twin zones
 tamper_model = "calib/tamper_model.json"   # optional: the notebook's SAM-trained tamper classifier
@@ -495,6 +501,92 @@ site footage: check them against your cameras' night and rain behaviour before r
 > overrides any class. VIEW_LOST, the other path to INVALID, does come from the classifier (or from a
 > SHIFTED class with no homography).
 
+## Re-fit a moved camera
+
+When one camera is knocked, a full calibration run is more than it needs: the deck, the permanent AprilTags and
+the other cameras are still right. A **re-fit** re-solves that one camera only. It takes a few snapshots of the
+camera and solves its pose and focal length against the tags, with each tag's pose held at the value of the current
+calibration. The tags are fixed, so the plan frame, the scale and every other camera stay as they were. The lens is
+kept from the camera's record. No vanishing points, no other camera and no GA refinement are used.
+
+The move is measured against the old reference image, not against the tags alone. A camera that was GA-refined
+may carry a correction that the tags do not give, so the re-fit measures how far the view moved between the
+reference and the new frames, and applies only that motion to the record. A GA-refined camera that did not move
+therefore reports about 0 cm and 0°. If the reference image is missing, the pose comes from the tags alone; for a
+GA-refined camera the run then notes it as a review reason.
+
+**What comes out.** A re-fit is a staged run, like any other (see [Automatic calibration runs](#automatic-calibration-runs)).
+Its folder holds a complete result set: the current results with only that camera's record, overlay and reference
+replaced. Nothing in `<dir>` changes until the run is promoted, and promoting it re-proposes that camera alone. Each
+re-fit reports its measured move, which the runs card and the camera's health note show:
+
+- the position change (cm) and the rotation (°);
+- the focal length change (%);
+- the **deck shift**: the 90th percentile of how far the deck point seen at a pixel moves, in cm.
+
+The same numbers are in the record (`calibration.refit`) and in `report.json` (`refit`).
+
+**Quality gate.** A re-fit uses the calibration gate: the tag-corner RMS must stay at or under 1 px, and each flat
+tag left out in turn (when 3 or more tags are in view) must be predicted from the others to within 2 % of its edge
+and 10 cm of its place. A re-fit
+that fails the gate is **NEEDS REVIEW**, with reasons such as:
+
+- `only N tag(s) in the fit`
+- `tag corner RMS 1.40 px`
+- `checkpoint tag 3 edge +2.6 %`
+- `checkpoint tag 3 off by 14 cm`
+
+A camera with fewer than 2 known tags in view does not get a result at all. The run fails for that camera with
+`re-fit: only N known tag(s) visible [...] (M detected)`, and the current calibration stays as it was.
+
+**Triggers.** With `auto_refit = true` (the default), a re-fit starts by itself when:
+
+- the tamper monitor raises a **SHIFTED** alarm on the camera;
+- the camera guard has been **Compensated** without a break for longer than `refit_after_compensated_s`;
+- a drift check finds the permanent tags shifted: every `drift_check_every_h` hours the known tags in a live
+  frame are compared with where the calibration puts them, and a median offset above `drift_px` pixels starts a
+  re-fit. The check starts after `auto_quiet_s` and is inconclusive when fewer than 2 known tags are in view.
+
+No triggered re-fit starts while a run is capturing or calibrating, while a re-fit of that camera is already
+waiting, or within `refit_cooldown_s` of the last triggered re-fit of that camera. A camera that is not calibrated
+is never re-fitted by a trigger. Set `auto_refit = false` to turn all triggers off, drift checks included. The
+**Re-fit** button still works.
+
+**Triggered re-fits are only staged.** Nothing applies them by itself. An engineer finds the run in the **Calibration
+runs** card, where it is listed as a re-fit with its trigger (for example `(auto: tamper: SHIFTED)`) and its measured
+move. **Propose this run** appears when the camera came out ok; another engineer then confirms, as usual. A re-fit that
+needs review has no proposal button: re-fit the camera again, or run **Calibrate now**. Applying small re-fits
+automatically is planned for a later release.
+
+**The Re-fit button.** Each calibrated camera on the **Calibration** page has a **Re-fit** button (it is shown only
+when `[calibration] ga` is set, and disabled while a run is in progress). It starts the re-fit at once, as a run that
+is promoted at once and proposed by the engineer who pressed it. Another engineer confirms it. A re-fit that needs
+review is adopted anyway, so the camera shows NEEDS REVIEW until its tags are fixed.
+
+**A staged re-fit goes stale.** A re-fit is staged against the calibration that is current when it starts. If
+`twin_cameras.json` changes before it is proposed (another run is promoted, a camera is proposed again, another
+camera is re-fitted), the re-fit is refused with `the calibration changed since re-fit <id> was staged: re-fit again`.
+A stale re-fit is no longer offered, and a new one may start.
+
+**Health.** A re-fit shows in the camera's health verdict (see [Calibration health](#calibration-health)):
+
+- the camera is moved and a re-fit is running: `AUTO_CORRECTING`, with the run's progress;
+- the camera is moved and a re-fit is staged: `NEEDS_ASSISTANCE` with `MOVED_TOO_FAR`, naming the run and its
+  measured move;
+- the camera is moved and its re-fit failed: `MOVED_TOO_FAR`, with the run's reasons;
+- the camera is not moved and a re-fit is staged: `REFIT_READY`, which asks for an engineer's decision and is not a fault.
+
+**Offline.** `vg360-calib refit` re-fits one camera from the files of a calibration folder:
+
+```bash
+vg360-calib refit --dir calib/ --camera CAM-02 --frames snapshots/CAM-02/ --ga ga_deck.json --out calib-refit/
+# add --fix-focal to keep the focal length of the record (six parameters)
+```
+
+`--dir` is the current calibration (its `twin_cameras.json` and `reference_CAM-02.png`), `--frames` holds that
+camera's stills, and `--out` receives a complete result set. Review it (the overlay, the printed move and any
+review reasons), copy it into `calib/`, then press **Propose again** on the camera.
+
 ## Calibration health
 
 Each camera has one health verdict, shown as a pill on the Overview, Calibration and Live pages. It combines
@@ -504,7 +596,7 @@ right now, and if not, what should be done?
 | state | meaning |
 |---|---|
 | `OK` | the camera is calibrated, confirmed and in position |
-| `AUTO_CORRECTING` | the system is correcting on its own (waiting for the first frame, capturing the guard reference, a small move being compensated, realigning, analytics paused while the guard re-checks the view, or a calibration run that is capturing or calibrating). No action needed |
+| `AUTO_CORRECTING` | the system is correcting on its own (waiting for the first frame, capturing the guard reference, a small move being compensated, realigning, analytics paused while the guard re-checks the view, a calibration run that is capturing or calibrating, or a re-fit of a moved camera that is running). No action needed |
 | `NEEDS_ASSISTANCE` | a person must act. The pill shows the reason, and the console shows the detail and the next step |
 
 The rules are checked in the order below, and the first match wins. A camera that is not calibrated is judged
@@ -515,7 +607,7 @@ on its stream and guard alone.
 | 1 | `STREAM_DOWN` | the stream has an error, or no frame for 10 s | check the camera's power, network and RTSP address |
 | 2 | `BLOCKED` | the lens is blocked or covered (guard Blocked, or an OCCLUDED alarm) | remove what covers the lens, or clean it |
 | 3 | `VIEW_LOST` | the camera no longer sees the calibrated view (guard ViewLost, or a VIEW_LOST alarm) | check the camera still points at the deck; if it was moved on purpose, recalibrate |
-| 4 | `MOVED_TOO_FAR` | the calibration is INVALID because the camera moved (while confirmed, or with a SHIFTED alarm), or the camera moved beyond automatic correction and is paused | re-run `vg360-calib`, then propose and confirm the new calibration |
+| 4 | `MOVED_TOO_FAR` | the calibration is INVALID because the camera moved (while confirmed, or with a SHIFTED alarm), or the camera moved beyond automatic correction and is paused. A moved camera with a re-fit running is `AUTO_CORRECTING`; with a staged or failed re-fit, the detail names its run | re-run `vg360-calib` (or re-fit the camera), then propose and confirm the new calibration; for a staged re-fit, check its overlay and propose it |
 | 5 | `NEEDS_REVIEW` | the calibration report needs an engineer's review | review the calibration report; fix the capture and re-run `vg360-calib` |
 | 6 | `NOT_CONFIRMED` | the calibration is proposed but not yet confirmed, was invalidated since its last confirmation, or was never confirmed | an engineer proposes and a second engineer confirms on the Calibration page |
 | 7 | `NOT_WATCHED` | tamper monitoring is off (no tamper reference) | provide the tamper reference image and reload |
@@ -523,10 +615,16 @@ on its stream and guard alone.
 | 9 | `TOO_FEW_TAGS` | the newest calibration run with an outcome for the camera was short of AprilTags: too few seen, or no tag linked the camera to the others (the run's reasons name a tag) | make sure the permanent tags are visible, clean and lit, then press **Calibrate now** |
 | 10 | `GATE_FAILED` | the same run failed the calibration quality gate for another reason, such as a checkpoint tag off by too much or a missing output | check the calibration report (quality gate), fix the cause, then press **Calibrate now** |
 | 11 | `CAPTURE_FAILED` | the full-resolution stills of the camera could not be taken (the run's reasons start with `capture:`) | check the camera is reachable at full resolution (RTSP or ONVIF), then press **Calibrate now** |
+| 12 | `REFIT_READY` | a re-fit of the camera is staged and waiting for an engineer (nothing is wrong with the camera) | check the run's overlay on the **Calibration** page, then propose it; another engineer confirms. If it is not wanted, leave it: it stays staged (no triggered re-fit of that camera starts meanwhile) and drops out once the calibration changes |
 
 Rules 9 to 11 read the newest finished run that has a failed or needs-review outcome for the camera. They
 stop applying once an engineer confirms a calibration after that run finished. The detail reads
-`calibration run <id>: <reasons>` (cut to 300 characters).
+`calibration run <id>: <reasons>` (cut to 300 characters). A failed re-fit counts too, so a re-fit that
+failed on a poor fit reads `TOO_FEW_TAGS` (its reason mentions a tag), and one that failed the checkpoints
+reads `GATE_FAILED`.
+
+Rule 12 is checked after them: a staged re-fit is reported only when nothing above it applies, so an
+unconfirmed or failed calibration is explained first.
 
 `AUTO_CORRECTING` carries no reason and no next step (`none: correcting automatically`); its detail says what is
 happening, for example `calibration run: capturing 3/9`. `OK` is shown only when the analytics run as calibrated.
